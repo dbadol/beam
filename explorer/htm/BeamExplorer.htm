@@ -2186,6 +2186,29 @@
     return AddClass(MakeRef(UrlSelf('contract', { id: cid }), safeCid), 'cid', 'title="' + safeCid + '"');
   }
 
+  function MakeBlob(val) {
+    const safeVal = escapeHtml(val);
+    return AddClass(safeVal, 'blob', 'title="' + safeVal + '"');
+  }
+
+  function MakeTime(time) {
+    // Convert string UTC timestamps like "YYYY.MM.DD HH:MM:SS" into Unix seconds if needed
+    // (E.g. for Atomic Swaps, the explorer node answers with strings instead of Unix epoch)
+    let rawTime = time;
+    if (typeof time === 'string' && isNaN(Number(time))) {
+      const m = time.trim().match(/^(\d{4})\.(\d{2})\.(\d{2})[ T](\d{2}:\d{2}:\d{2}(?:\.\d+)?)$/);
+      if (!m) { return AddClass(escapeHtml(time), 'time'); }
+      const ms = Date.parse(m[1] + '-' + m[2] + '-' + m[3] + 'T' + m[4] + 'Z');
+      if (isNaN(ms)) { return AddClass(escapeHtml(time), 'time'); }
+      rawTime = ms / 1000;
+    }
+    const safeRawTime = escapeHtml(rawTime);
+    const localFormatted = escapeHtml(formatTimestamp(rawTime, 'local'));
+    const utcFormatted = escapeHtml(formatTimestamp(rawTime));
+    if (!localFormatted) { return AddClass(escapeHtml(time), 'time'); }
+    return AddClass(localFormatted, 'time', 'data-raw="' + safeRawTime + '" title="UTC: ' + utcFormatted + '"');
+  }
+
   function MakeFundsTbl(jFunds) {
     if (!jFunds) return '';
 
@@ -2259,19 +2282,11 @@
 
     if (obj.type == 'height') { return MakeBlock(obj.value) }
 
-    if (obj.type == 'blob') {
-      const safeVal = escapeHtml(obj.value);
-      return AddClass(safeVal, 'blob', 'title="' + safeVal + '"');
-    }
+    if (obj.type == 'blob') { return MakeBlob(obj.value) }
 
     if (obj.type == 'bool') { return obj.value > 0 ? AddClass('yes', 'bool yes') : AddClass('no', 'bool no') }
 
-    if (obj.type == 'time') {
-      const safeRawTime = escapeHtml(obj.value);
-      const localFormatted = escapeHtml(formatTimestamp(obj.value, 'local'));
-      const utcFormatted = escapeHtml(formatTimestamp(obj.value));
-      return AddClass(localFormatted, 'time', 'data-raw="' + safeRawTime + '" title="UTC: ' + utcFormatted + '"');
-    }
+    if (obj.type == 'time') { return MakeTime(obj.value) }
     // Remark: We keep as 'data-raw' the raw timestamp (given in seconds since 01/01/1970 00:00 UTC)
 
     return '';
@@ -3036,12 +3051,13 @@
             + '</tr></thead>';
       for (const o of jData) {
         const beam = MakeAmountClr(o.beam_amount) + ' BEAM';
+        const swap = MakeAmountClr(o.swap_amount) + ' ' + escapeHtml(o.swap_currency);
         text += '<tr>'
-              + MakeCellRA(o.is_beam_side ? beam : escapeHtml(o.swap_amount))
-              + MakeCellRA(o.is_beam_side ? escapeHtml(o.swap_amount) : beam)
-              + MakeCell(escapeHtml(o.time_created))
-              + MakeCellRA(escapeHtml(o.height_expired))
-              + MakeCell(escapeHtml(o.txId))
+              + MakeCellRA(o.is_beam_side ? beam : swap)
+              + MakeCellRA(o.is_beam_side ? swap : beam)
+              + MakeCell(MakeTime(o.time_created))
+              + MakeCellRA(AddClass(escapeHtml(o.height_expired), 'blockHeight'))
+              + MakeCell(MakeBlob(o.txId))
               + '</tr>';
       }
       text += '</table>';
@@ -3069,9 +3085,35 @@
 
   function DisplayAtomicSwapTotals() { // Query node for Atomic Swap totals and display them in existing 'div'
     const jData = JSON.parse(this.responseText);
-    let text = Obj2Html(jData);
     const el = document.getElementById('divSwapTotals'); // Check the div still exists
-    if (el) el.innerHTML = text;
+    if (!el) return;
+
+    const keys = Object.keys(jData);
+    if (keys.length === 0) {
+      el.innerHTML = '<p class="noDataText">(none)</p>';
+      return;
+    }
+
+    // Put 'total_swaps_count' in first position if present
+    const countKey = 'total_swaps_count';
+    const countIndex = keys.indexOf(countKey);
+    if (countIndex > 0) {
+      keys.splice(countIndex, 1); // Remove it from its position...
+      keys.unshift(countKey); // ...then add it to the top
+    }
+
+    // Display totals as a headerless table with formatted labels and amounts
+    let text = '<table class="dataTable" border="1" cellspacing="0">';
+    for (const key of keys) {
+      let label = key.replace(/_/g, ' '); // Remove the underscores
+      if (key !== countKey) {
+        label = label.replace(/^(\S+)/, w => w.toUpperCase()); // Put the currency (first word) in uppercase
+      }
+      const valueCell = (key === countKey) ? MakeCellRA(escapeHtml(jData[key])) : MakeCellAmount(jData[key]);
+      text += '<tr>' + MakeCell(escapeHtml(label)) + valueCell + '</tr>';
+    }
+    text += '</table>';
+    el.innerHTML = text;
   }
 
   function DisplayAssetSwaps() {
