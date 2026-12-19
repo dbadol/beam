@@ -24,8 +24,12 @@
 #include "wallet/core/base58.h"
 #include "wallet/core/contracts/shaders_manager.h"
 #include "wallet/core/simple_transaction.h"
+#ifdef BEAM_ATOMIC_SWAP_SUPPORT
+#include "wallet/transactions/swaps/swap_transaction.h"
+#endif // BEAM_ATOMIC_SWAP_SUPPORT
 #ifdef BEAM_ASSET_SWAP_SUPPORT
 #include "wallet/transactions/dex/dex_tx.h"
+#include "wallet/transactions/dex/dex_tx_builder.h"
 #endif  // BEAM_ASSET_SWAP_SUPPORT
 #include "wallet/client/wallet_client.h"
 #include "utility/test_helpers.h"
@@ -75,6 +79,7 @@ namespace Shaders {
 #	include "../bvm/Shaders/common.h"
 #	include "../bvm/Shaders/pbft/pbft_dpos.h"
 #	include "../bvm/Shaders/pbft/pbft_stat.h"
+#	include "../bvm/Shaders/sidechain_pos/contract_l1.h"
 } // namespace Shaders
 
 namespace
@@ -1986,6 +1991,209 @@ namespace
 
 
 
+    // Invoke data handed back by an app: the user is shown what a rebuild may spend, the app isn't re-run with more
+    // privilege than the caller has, and a rebuilt tx doesn't pay a higher fee than the one first built
+    void TestInvokeDataFromCaller(Rules& r)
+    {
+        printf("Testing contract tx from caller-supplied invoke data...\n");
+
+        io::Reactor::Ptr mainReactor(io::Reactor::create());
+        io::Reactor::Scope scope(*mainReactor);
+
+        string nodePath = "node.db";
+        if (boost::filesystem::exists(nodePath))
+            boost::filesystem::remove(nodePath);
+
+        int completedCount = 0;
+        auto f = [&completedCount, mainReactor](auto txID)
+        {
+            --completedCount;
+            if (completedCount == 0)
+                mainReactor->stop();
+        };
+
+        auto dbSender = createSqliteWalletDB(SenderWalletDB, false, true);
+        auto treasury = createTreasury(dbSender, AmountList{Rules::Coin * 300000});
+
+        Node node;
+        InitNodeToTest(node, r, treasury, nullptr, 32125, 1000, nodePath, {}, true); // a block per second
+        node.m_Cfg.m_Timeout.m_MiningSoftRestart_ms = 100; // a new tx must reach the miner well before its block is solved
+        io::Address nodeAddress;
+        nodeAddress.resolve("127.0.0.1");
+        nodeAddress.port(32125);
+
+        TestWalletRig sender(dbSender, f, TestWalletRig::Type::Regular, false, 0, nodeAddress);
+
+        MyManager man(*sender.m_Wallet);
+        man.set_Privilege(2);
+        MyManager::Compile(man.m_BodyManager, "vault/app.wasm", MyManager::Kind::Manager);
+        MyManager::Compile(man.m_BodyContract, "vault/contract.wasm", MyManager::Kind::Contract);
+
+        man.m_Args["role"] = "manager";
+        man.m_Args["action"] = "create";
+        man.RunSync(1);
+        WALLET_CHECK(man.m_Done && !man.m_Err);
+        WALLET_CHECK(man.DoTx(completedCount));
+
+        man.m_Args["action"] = "view";
+        man.RunSync(1);
+        WALLET_CHECK(man.m_Done && !man.m_Err);
+
+        std::string sCid;
+        WALLET_CHECK(man.get_OutpStr("\"cid\": \"", sCid, bvm2::ContractID::nTxtLen));
+
+        const Amount deposit = 377000;
+
+        // a deposit as the app builds it, then turned into a dependent tx whose parent context doesn't exist:
+        // the node refuses it and the wallet rebuilds the tx by running the app the data carries
+        auto forge = [&](bvm2::ContractInvokeData& vData)
+        {
+            man.m_Args["cid"] = sCid;
+            man.m_Args["role"] = "my_account";
+            man.m_Args["action"] = "deposit";
+            man.m_Args["amount"] = std::to_string(deposit);
+            man.RunSync(1);
+            WALLET_CHECK(man.m_Done && !man.m_Err);
+
+            vData = man.get_InvokeData();
+            WALLET_CHECK(vData.m_vec.size() == 1);
+
+            Block::SystemState::Full sTip;
+            dbSender->get_History().get_Tip(sTip);
+
+            auto& e = vData.m_vec.front();
+            e.m_Flags |=
+                bvm2::ContractInvokeEntry::Flags::Dependent |
+                bvm2::ContractInvokeEntry::Flags::SaveAppInvoke |
+                bvm2::ContractInvokeEntry::Flags::SaveSpendMax;
+            e.m_ParentCtx.m_Height = sTip.get_Height() + 1;
+            e.m_ParentCtx.m_Hash = 1U;
+            e.m_Spend.clear(); // spends nothing as built
+
+            vData.m_SpendMax[0] = deposit;
+            vData.m_AppInvoke.m_App = man.m_BodyManager;
+            vData.m_AppInvoke.m_Contract = man.m_BodyContract;
+            vData.m_AppInvoke.m_Args = man.m_Args;
+            vData.m_AppInvoke.m_Privilege = 2;
+        };
+
+        ApiInitData data;
+        data.walletDB = sender.m_WalletDB;
+        data.wallet = sender.m_Wallet;
+        data.appId = "appid";
+        data.appName = "appname";
+        data.contracts = IShadersManager::CreateInstance(*sender.m_Wallet, data.appId, data.appName, 0);
+
+        {
+            bvm2::ContractInvokeData vData;
+            forge(vData);
+            WALLET_CHECK(vData.get_FullSpend().empty());
+
+            // what the app's user is asked to approve
+            ApiTest api(data);
+            json req =
+            {
+                {"jsonrpc", "2.0"},
+                {"id", 1},
+                {"method", "process_invoke_data"},
+                {"params", {{"data", toByteBuffer(vData)}}}
+            };
+            std::string sReq = req.dump();
+            auto pres = api.parseAPIRequest(sReq.data(), sReq.size());
+            WALLET_CHECK(pres.is_initialized() && pres->acinfo.appsAllowed);
+            if (pres)
+            {
+                auto it = pres->minfo.spend.find(0);
+                WALLET_CHECK((pres->minfo.spend.end() != it) && (it->second == AmountBig::Number(deposit)));
+                WALLET_CHECK(pres->minfo.limits && pres->minfo.limits->count(0)); // shown as a limit, not as the exact amount
+            }
+
+            // the app was created with no privilege, the stored data can't claim more
+            boost::optional<TxID> txid;
+            data.contracts->ProcessTxData(toByteBuffer(vData), [&txid](const boost::optional<TxID>& id, boost::optional<std::string>&&) { txid = id; });
+            WALLET_CHECK(txid.is_initialized());
+            if (txid)
+            {
+                bvm2::ContractInvokeData vStored;
+                WALLET_CHECK(storage::getTxParameter(*dbSender, *txid, TxParameterID::ContractDataPacked, vStored));
+                WALLET_CHECK(vStored.m_AppInvoke.m_Privilege == 0);
+
+                // the rebuilt deposit is within the limit and costs the same fee: it goes through
+                completedCount++;
+                mainReactor->run();
+                WALLET_CHECK(dbSender->getTx(*txid)->m_status == wallet::TxStatus::Completed);
+            }
+        }
+
+        {
+            // no explicit max spend: the amounts first built are the limit, a rebuild that spends slightly more is refused
+            bvm2::ContractInvokeData vData;
+            forge(vData);
+
+            auto& e = vData.m_vec.front();
+            e.m_Flags &= ~bvm2::ContractInvokeEntry::Flags::SaveSpendMax;
+            vData.m_SpendMax.clear();
+            e.m_Spend[0] = deposit - deposit / 200; // the rebuild spends 0.5% more
+
+            auto txid = sender.m_Wallet->StartTransaction(
+                CreateTransactionParameters(TxType::Contract)
+                .SetParameter(TxParameterID::ContractDataPacked, vData));
+
+            auto timer = io::Timer::create(*mainReactor);
+            timer->start(30000, false, [mainReactor]() { mainReactor->stop(); });
+            completedCount++;
+            mainReactor->run();
+            timer->cancel();
+            WALLET_CHECK(dbSender->getTx(txid)->m_status == wallet::TxStatus::Failed);
+        }
+
+        {
+            // the rebuild deploys an oversized contract instead, which costs a higher fee than the deposit first built
+            bvm2::ContractInvokeData vData;
+            forge(vData);
+
+            Block::SystemState::Full sTip;
+            dbSender->get_History().get_Tip(sTip);
+            Amount feeFirst = vData.get_FullFee(sTip.get_Height() + 1);
+
+            MyManager::Compile(man.m_BodyContract, "vault_anon/contract.wasm", MyManager::Kind::Contract);
+            man.m_BodyContract.resize(40000); // the trailing bytes are never executed, but are paid for
+            man.m_Args.clear();
+            man.m_Args["role"] = "manager";
+            man.m_Args["action"] = "create";
+            man.RunSync(1);
+            WALLET_CHECK(man.m_Done && !man.m_Err);
+            Amount feeRebuilt = man.get_InvokeData().get_FullFee(sTip.get_Height() + 1);
+            printf("fee first=%llu, rebuilt=%llu\n", (unsigned long long) feeFirst, (unsigned long long) feeRebuilt);
+            WALLET_CHECK(feeRebuilt > feeFirst);
+
+            vData.m_AppInvoke.m_Contract = man.m_BodyContract;
+            vData.m_AppInvoke.m_Args = man.m_Args;
+
+            auto txid = sender.m_Wallet->StartTransaction(
+                CreateTransactionParameters(TxType::Contract)
+                .SetParameter(TxParameterID::ContractDataPacked, vData));
+
+            // refused on every rebuild, the tx expires. The timer only keeps a tx that never ends from hanging the test
+            auto timer = io::Timer::create(*mainReactor);
+            timer->start(30000, false, [mainReactor]() { mainReactor->stop(); });
+            completedCount++;
+            mainReactor->run();
+            timer->cancel();
+            WALLET_CHECK(dbSender->getTx(txid)->m_status == wallet::TxStatus::Failed);
+        }
+
+        {
+            // the wallet is destroyed while a dependent tx is pending
+            bvm2::ContractInvokeData vData;
+            forge(vData);
+
+            sender.m_Wallet->StartTransaction(
+                CreateTransactionParameters(TxType::Contract)
+                .SetParameter(TxParameterID::ContractDataPacked, vData));
+        }
+    }
+
     void TestAppShader2(Rules& r)
     {
         printf("Testing upgradable2...\n");
@@ -3297,6 +3505,107 @@ namespace
     }
 
 
+    void TestBridgeExtractorMissingHdrs(Node& node, const ContractID& cidL1, uint32_t nExpected)
+    {
+        // The bridge event extractor, with only the tip in its header history. None of the events' headers is there,
+        // so for each event it has to fetch the header, get it proven against the tip, and then verify the log proof
+        printf("Bridge extractor, missing headers...\n");
+
+        struct MyExtractor
+            :public EventsExtractor2
+        {
+            uint32_t m_nExpected = 0;
+            uint32_t m_nEvents = 0;
+            uint32_t m_nHdrMissing = 0;
+            bool m_Prune = true;
+
+            void OnNewTip() override
+            {
+                if (m_Prune)
+                {
+                    // keep the tip only
+                    auto& m = get_Hist().m_Map;
+                    while (m.size() > 1)
+                        m.erase(m.begin());
+                }
+            }
+
+            Kind get_EventKind(const Blob& val) override
+            {
+                return (sizeof(Shaders::SidechainPos::L1::Method::BridgeOp) == val.n) ? Kind::ProofNeeded : Kind::Drop;
+            }
+
+            void OnEvent(const Blob& val) override
+            {
+                if (Kind::ProofNeeded == get_EventKind(val))
+                {
+                    // the events were requested while the history was pruned. Stop pruning, so that fetched headers stay
+                    m_Prune = false;
+
+                    Block::SystemState::Full s;
+                    if (!get_Hist().get_At(s, m_posLast.m_Height))
+                        m_nHdrMissing++;
+                }
+
+                EventsExtractor2::OnEvent(val);
+            }
+
+            void OnEvent2(const HeightPos& pos, ByteBuffer&&) override
+            {
+                // delivered only once the log proof is verified. And the fetched header is added to the history only once its state proof is verified
+                Block::SystemState::Full s;
+                WALLET_CHECK(get_Hist().get_At(s, pos.m_Height));
+
+                if (++m_nEvents == m_nExpected)
+                    io::Reactor::get_Current().stop();
+            }
+        };
+
+        std::unique_ptr<MyExtractor> pExtr;
+
+        // start once the events are buried, so that none of them is in the tip block
+        Height hStart = node.get_Processor().m_Cursor.m_hh.m_Height + 2;
+        uint32_t nTicks = 0;
+
+        io::Timer::Ptr pTimer = io::Timer::create(io::Reactor::get_Current());
+        pTimer->start(100, true, [&]()
+        {
+            if (++nTicks > 600)
+            {
+                WALLET_CHECK(!"bridge extractor timeout");
+                io::Reactor::get_Current().stop();
+                return;
+            }
+
+            if (pExtr || (node.get_Processor().m_Cursor.m_hh.m_Height < hStart))
+                return;
+
+            pExtr = std::make_unique<MyExtractor>();
+            pExtr->m_nExpected = nExpected;
+
+            Shaders::Env::Key_T<uint8_t> key;
+            key.m_Prefix.m_Cid = cidL1;
+            key.m_Prefix.m_Tag = Shaders::KeyTag::Internal;
+            key.m_KeyInContract = Shaders::SidechainPos::L1::Tags::s_BridgeExp;
+            Blob(&key, sizeof(key)).Export(pExtr->m_Key);
+
+            io::Address addr;
+            addr.resolve("127.0.0.1");
+            addr.port(node.m_Cfg.m_Listen.port());
+            pExtr->Init(addr);
+        });
+
+        io::Reactor::get_Current().run();
+        pTimer->cancel();
+
+        WALLET_CHECK(pExtr);
+        if (pExtr)
+        {
+            WALLET_CHECK(pExtr->m_nEvents == nExpected);
+            WALLET_CHECK(pExtr->m_nHdrMissing == nExpected);
+        }
+    }
+
     void TestBridgeL2(Rules& r)
     {
         printf("Testing L2 bridge ...\n");
@@ -3457,6 +3766,8 @@ namespace
 
         manSender.RunSync(1);
         WALLET_CHECK(manSender.m_Done && !manSender.m_Err);
+
+        TestBridgeExtractorMissingHdrs(node, pars.m_cidBridgeL1, static_cast<uint32_t>(pars.m_xfToL2.size()));
 
         // wait for L2 to process import and export
         pars.m_WaitingForExport = true;
@@ -4047,6 +4358,366 @@ namespace
         checkNotSettable(dexCreator);
 #endif  // BEAM_ASSET_SWAP_SUPPORT
     }
+
+    void TestUnsolicitedSelfSplit()
+    {
+        cout << "\nTesting incoming tx with forged own m_From cannot become a self-split paying an attacker-chosen fee...\n";
+
+        io::Reactor::Ptr mainReactor{ io::Reactor::create() };
+        io::Reactor::Scope scope(*mainReactor);
+
+        int completedCount = 1;
+        auto f = [&completedCount, mainReactor](auto)
+        {
+            if (--completedCount == 0)
+                mainReactor->stop();
+        };
+
+        TestNode node;
+        TestWalletRig victim(createSenderWalletDB(), f);   // coins {5,2,1,9} = 17
+        TestWalletRig attacker(createReceiverWalletDB(), f);
+
+        auto balanceOf = [](TestWalletRig& rig)
+        {
+            Amount total = 0;
+            for (const auto& c : rig.GetCoins())
+                if (c.m_status == Coin::Available)
+                    total += c.m_ID.m_Value;
+            return total;
+        };
+        const Amount balanceBefore = balanceOf(victim);
+        cout << "victim balance before=" << balanceBefore << endl;
+
+        SetTxParameter msg;
+        msg.m_From = victim.m_BbsAddr;          // forged: the victim's OWN address, known to anyone who ever paid it
+        msg.m_TxID = GenerateTxID();
+        msg.m_Type = TxType::Simple;
+        msg.AddParameter(TxParameterID::IsSender, false)
+            .AddParameter(TxParameterID::Amount, Amount(1))
+            .AddParameter(TxParameterID::Fee, Amount(15))   // attacker-chosen: nearly the whole balance
+            .AddParameter(TxParameterID::Lifetime, Height(200))
+            .AddParameter(TxParameterID::PeerProtoVersion, BaseTransaction::s_ProtoVersion);
+
+        io::Timer::Ptr timer = io::Timer::create(*mainReactor);
+        timer->start(10000, false, [mainReactor]() { mainReactor->stop(); });
+
+        attacker.m_messageEndpoint->Send(victim.m_BbsAddr, msg);
+        mainReactor->run();
+
+        auto tx = victim.m_WalletDB->getTx(msg.m_TxID);
+        if (tx)
+            cout << "victim tx status=" << static_cast<int>(tx->m_status) << " amount=" << tx->m_amount << " fee=" << tx->m_fee << " selfTx=" << tx->m_selfTx << endl;
+        const Amount balanceAfter = balanceOf(victim);
+        cout << "victim balance after=" << balanceAfter << endl;
+
+        WALLET_CHECK(!tx);
+        WALLET_CHECK(balanceAfter == balanceBefore);
+    }
+
+    void TestLateFailureReason()
+    {
+        cout << "\nTesting a peer failure message is ignored once the tx was handed to the node...\n";
+
+        io::Reactor::Ptr mainReactor{ io::Reactor::create() };
+        io::Reactor::Scope scope(*mainReactor);
+
+        int completedCount = 2;
+        auto f = [&completedCount, mainReactor](auto)
+        {
+            if (--completedCount == 0)
+                mainReactor->stop();
+        };
+
+        TestNode node;
+        TestWalletRig sender(createSenderWalletDB(), f);
+        TestWalletRig receiver(createReceiverWalletDB(), f);
+        sender.m_Wallet->SetBufferSize(2); // the tx reaches the node 1 s after register_tx
+
+        auto txId = sender.m_Wallet->StartTransaction(CreateSimpleTransactionParameters()
+            .SetParameter(TxParameterID::PeerAddr, receiver.m_BbsAddr)
+            .SetParameter(TxParameterID::Amount, Amount(4))
+            .SetParameter(TxParameterID::Fee, Amount(2))
+            .SetParameter(TxParameterID::Lifetime, Height(200)));
+
+        // the moment the sender holds the receiver's signature it has handed the tx to the node; the receiver then "cancels"
+        bool failureSent = false;
+        io::Timer::Ptr poll = io::Timer::create(*mainReactor);
+        poll->start(5, true, [&]()
+        {
+            ECC::Scalar sig;
+            if (failureSent || !storage::getTxParameter(*sender.m_WalletDB, txId, TxParameterID::PeerSignature, sig))
+                return;
+            failureSent = true;
+
+            SetTxParameter msg;
+            msg.m_From = receiver.m_BbsAddr;
+            msg.m_TxID = txId;
+            msg.m_Type = TxType::Simple;
+            msg.AddParameter(TxParameterID::FailureReason, TxFailureReason::Canceled);
+            receiver.m_messageEndpoint->Send(sender.m_BbsAddr, msg);
+        });
+
+        io::Timer::Ptr timer = io::Timer::create(*mainReactor);
+        timer->start(20000, false, [mainReactor]() { mainReactor->stop(); });
+        mainReactor->run();
+
+        auto stx = sender.m_WalletDB->getTx(txId);
+        auto rtx = receiver.m_WalletDB->getTx(txId);
+        TxFailureReason storedReason = TxFailureReason::Unknown;
+        bool reasonStored = storage::getTxParameter(*sender.m_WalletDB, txId, TxParameterID::FailureReason, storedReason);
+        cout << "failure sent=" << failureSent << " stored=" << reasonStored
+             << " sender status=" << (stx ? static_cast<int>(stx->m_status) : -1)
+             << " receiver status=" << (rtx ? static_cast<int>(rtx->m_status) : -1) << endl;
+
+        WALLET_CHECK(failureSent);
+        WALLET_CHECK(reasonStored); // the message was delivered and applied before the node answered
+        WALLET_CHECK(stx && stx->m_status == TxStatus::Completed); // ... and did not fail the payment
+        WALLET_CHECK(rtx && rtx->m_status == TxStatus::Completed);
+    }
+
+#ifdef BEAM_ATOMIC_SWAP_SUPPORT
+    void TestSwapRedeemParamsNotSettable()
+    {
+        cout << "\nTesting the Beam side of a swap does not take the redeem hashlock image from the peer...\n";
+
+        io::Reactor::Ptr mainReactor{ io::Reactor::create() };
+        io::Reactor::Scope scope(*mainReactor);
+
+        TestNode node;
+        TestWalletRig rig(createSenderWalletDB(), [](auto) {});
+
+        AtomicSwapTransaction::Creator swapCreator(rig.m_WalletDB);
+        BaseTransaction::Creator& creator = swapCreator;
+        auto pTx = creator.Create(BaseTransaction::TxContext(*rig.m_Wallet, *rig.m_Wallet, GenerateTxID()));
+        pTx->SetParameter(TxParameterID::AtomicSwapIsBeamSide, true);
+
+        // the peer's signature parts of the redeem kernel are still accepted
+        WALLET_CHECK(pTx->IsTxParameterExternalSettable(TxParameterID::PeerSignature, SubTxIndex::BEAM_REDEEM_TX));
+        // the hashlock scheme is not negotiated with any second side, so its lock image must not arrive from the peer
+        WALLET_CHECK(!pTx->IsTxParameterExternalSettable(TxParameterID::PeerLockImage, SubTxIndex::BEAM_REDEEM_TX));
+        WALLET_CHECK(!pTx->IsTxParameterExternalSettable(TxParameterID::PeerLockImage, SubTxIndex::BEAM_REFUND_TX));
+        WALLET_CHECK(!pTx->IsTxParameterExternalSettable(TxParameterID::PeerLockImage, SubTxIndex::BEAM_LOCK_TX));
+    }
+
+    void TestSwapOfferAccept()
+    {
+        cout << "\nTesting a taken swap offer keeps only the public offer fields...\n";
+
+        io::Reactor::Ptr mainReactor{ io::Reactor::create() };
+        io::Reactor::Scope scope(*mainReactor);
+
+        auto makerDB = createSenderWalletDB();
+        auto maker = CreateSwapTransactionParameters();
+        FillSwapTxParams(&maker, *makerDB, 10, 300, 100, AtomicSwapCoin::Ethereum, 2000, 5, true);
+        auto genuine = PrepareSwapTxParamsForTokenization(MirrorSwapTxParams(maker));
+
+        // the maker adds what a real offer never carries
+        auto crafted = genuine;
+        Timestamp oldTime = 1000;
+        uintBig makerSecret = 77U;
+        WalletID someAddr = *genuine.GetParameter<WalletID>(TxParameterID::PeerAddr);
+        crafted.SetParameter(TxParameterID::State, AtomicSwapTransaction::State::HandlingContractTX);
+        crafted.SetParameter(TxParameterID::Status, TxStatus::Pending);
+        crafted.SetParameter(TxParameterID::CreateTime, oldTime);
+        crafted.SetParameter(TxParameterID::IsInitiator, false);
+        crafted.SetParameter(TxParameterID::IsSender, true);
+        crafted.SetParameter(TxParameterID::MyAddr, someAddr);
+        crafted.SetParameter(TxParameterID::AtomicSwapPeerPublicKey, std::string("0x1111111111111111111111111111111111111111"));
+        crafted.SetParameter(TxParameterID::AtomicSwapExternalLockTime, Height(500));
+        crafted.SetParameter(TxParameterID::AtomicSwapSecretPrivateKey, makerSecret, SubTxIndex::BEAM_REDEEM_TX);
+
+        // the offer reaches the taker as a token
+        auto parsed = ParseParameters(std::to_string(crafted));
+        WALLET_CHECK(parsed);
+        WALLET_CHECK(parsed->GetParameter<uintBig>(TxParameterID::AtomicSwapSecretPrivateKey, SubTxIndex::BEAM_REDEEM_TX));
+
+        auto take = PrepareSwapTxParamsForAccept(*parsed);
+
+        WALLET_CHECK(take.GetTxID() == genuine.GetTxID());
+        WALLET_CHECK(*take.GetParameter<TxType>(TxParameterID::TransactionType) == TxType::AtomicSwap);
+        WALLET_CHECK(*take.GetParameter<Amount>(TxParameterID::Amount) == 300);
+        WALLET_CHECK(*take.GetParameter<Amount>(TxParameterID::AtomicSwapAmount) == 2000);
+        WALLET_CHECK(*take.GetParameter<AtomicSwapCoin>(TxParameterID::AtomicSwapCoin) == AtomicSwapCoin::Ethereum);
+        WALLET_CHECK(*take.GetParameter<WalletID>(TxParameterID::PeerAddr) == *genuine.GetParameter<WalletID>(TxParameterID::PeerAddr));
+        WALLET_CHECK(*take.GetParameter<Height>(TxParameterID::MinHeight) == 10);
+        WALLET_CHECK(take.GetParameter<Height>(TxParameterID::Lifetime));
+        WALLET_CHECK(take.GetParameter<Height>(TxParameterID::PeerResponseTime));
+        WALLET_CHECK(*take.GetParameter<bool>(TxParameterID::AtomicSwapIsBeamSide) == false);
+
+        // a taker is the initiator, and sends Beam only on the Beam side
+        WALLET_CHECK(*take.GetParameter<bool>(TxParameterID::IsInitiator) == true);
+        WALLET_CHECK(*take.GetParameter<bool>(TxParameterID::IsSender) == false);
+        WALLET_CHECK(*take.GetParameter<Timestamp>(TxParameterID::CreateTime) > oldTime);
+
+        WALLET_CHECK(!take.GetParameter<AtomicSwapTransaction::State>(TxParameterID::State));
+        WALLET_CHECK(!take.GetParameter<TxStatus>(TxParameterID::Status));
+        WALLET_CHECK(!take.GetParameter<WalletID>(TxParameterID::MyAddr));
+        WALLET_CHECK(!take.GetParameter<std::string>(TxParameterID::AtomicSwapPeerPublicKey));
+        WALLET_CHECK(!take.GetParameter<Height>(TxParameterID::AtomicSwapExternalLockTime));
+        WALLET_CHECK(!take.GetParameter<uintBig>(TxParameterID::AtomicSwapSecretPrivateKey, SubTxIndex::BEAM_REDEEM_TX));
+    }
+#endif // BEAM_ATOMIC_SWAP_SUPPORT
+
+    void TestMalformedTxParameter()
+    {
+        cout << "\nTesting a malformed incoming tx parameter is rejected before it reaches the DB...\n";
+
+        io::Reactor::Ptr mainReactor{ io::Reactor::create() };
+        io::Reactor::Scope scope(*mainReactor);
+
+        TestNode node;
+        TestWalletRig victim(createSenderWalletDB(), [](auto) {});
+        TestWalletRig attacker(createReceiverWalletDB(), [](auto) {});
+
+        SetTxParameter msg;
+        msg.m_From = attacker.m_BbsAddr;
+        msg.m_TxID = GenerateTxID();
+        msg.m_Type = TxType::Simple;
+        msg.AddParameter(TxParameterID::IsSender, false)
+            .AddParameter(TxParameterID::Fee, Amount(2))
+            .AddParameter(TxParameterID::Lifetime, Height(200))
+            .AddParameter(TxParameterID::PeerProtoVersion, BaseTransaction::s_ProtoVersion);
+        msg.m_Parameters.emplace_back(TxParameterID::Amount, ByteBuffer{ 0x08 }); // length prefix without the bytes
+
+        io::Timer::Ptr timer = io::Timer::create(*mainReactor);
+        timer->start(3000, false, [mainReactor]() { mainReactor->stop(); });
+
+        attacker.m_messageEndpoint->Send(victim.m_BbsAddr, msg);
+        mainReactor->run();
+
+        WALLET_CHECK(!victim.m_WalletDB->getTx(msg.m_TxID));
+
+        bool historyReadable = true;
+        try
+        {
+            victim.m_WalletDB->getTxHistory();
+            victim.m_Wallet->ResumeAllTransactions();
+        }
+        catch (const std::exception&)
+        {
+            historyReadable = false;
+        }
+        WALLET_CHECK(historyReadable);
+
+        // the blob check itself
+        WALLET_CHECK(!IsValidTxParameterBlob(TxParameterID::Amount, ByteBuffer{ 0x08 }));
+        WALLET_CHECK(!IsValidTxParameterBlob(TxParameterID::IsSender, ByteBuffer{ 0x01, 0x02 })); // trailing byte
+        WALLET_CHECK(IsValidTxParameterBlob(TxParameterID::Amount, toByteBuffer(Amount(5))));
+        WALLET_CHECK(IsValidTxParameterBlob(TxParameterID::Amount, ByteBuffer{})); // empty means default
+        WALLET_CHECK(IsValidTxParameterBlob(TxParameterID::Message, ByteBuffer{ 0xFF, 0xFE }));
+        WALLET_CHECK(!IsValidTxParameterBlob(TxParameterID::DexReceiveAmount, ByteBuffer{ 0x08 }));
+        WALLET_CHECK(IsValidTxParameterBlob(TxParameterID::DexReceiveAsset, toByteBuffer(Asset::ID(7))));
+    }
+
+    void TestIncomingTxLifetimeCap()
+    {
+        cout << "\nTesting the receiver caps the lifetime a sender may set...\n";
+
+        io::Reactor::Ptr mainReactor{ io::Reactor::create() };
+        io::Reactor::Scope scope(*mainReactor);
+
+        auto f = [](auto) {};
+
+        TestNode node;
+        TestWalletRig receiver(createReceiverWalletDB(), f);
+        TestWalletRig sender(createSenderWalletDB(), f);
+
+        ECC::Scalar::Native sk = 7U;
+        ECC::Point::Native ptN = ECC::Context::get().G * sk;
+        ECC::Point pt = ptN; // any public data makes the receiver proceed to its signature
+
+        SetTxParameter msg;
+        msg.m_From = sender.m_BbsAddr;
+        msg.m_TxID = GenerateTxID();
+        msg.m_Type = TxType::Simple;
+        msg.AddParameter(TxParameterID::IsSender, false)
+            .AddParameter(TxParameterID::Amount, Amount(4))
+            .AddParameter(TxParameterID::Fee, Amount(2))
+            .AddParameter(TxParameterID::MinHeight, Height(1))
+            .AddParameter(TxParameterID::Lifetime, Height(1) << 62)
+            .AddParameter(TxParameterID::MaxHeight, Height(1) << 62) // the peer's MaxHeight is not taken, only PeerMaxHeight is
+            .AddParameter(TxParameterID::PeerPublicExcess, pt)
+            .AddParameter(TxParameterID::PeerPublicNonce, pt)
+            .AddParameter(TxParameterID::PeerProtoVersion, BaseTransaction::s_ProtoVersion);
+
+        io::Timer::Ptr timer = io::Timer::create(*mainReactor);
+        timer->start(3000, false, [mainReactor]() { mainReactor->stop(); });
+
+        sender.m_messageEndpoint->Send(receiver.m_BbsAddr, msg);
+        mainReactor->run();
+
+        auto tx = receiver.m_WalletDB->getTx(msg.m_TxID);
+        WALLET_CHECK(tx);
+        if (tx)
+        {
+            Height maxHeight = 0;
+            WALLET_CHECK(storage::getTxParameter(*receiver.m_WalletDB, msg.m_TxID, TxParameterID::MaxHeight, maxHeight));
+            Block::SystemState::Full tip;
+            receiver.m_WalletDB->get_History().get_Tip(tip);
+            cout << "receiver MaxHeight=" << maxHeight << " tip=" << tip.get_Height() << endl;
+            WALLET_CHECK(maxHeight <= tip.get_Height() + Rules::get().MaxKernelValidityDH);
+        }
+    }
+
+#ifdef BEAM_ASSET_SWAP_SUPPORT
+    void TestDexMakerLifetimeCap()
+    {
+        cout << "\nTesting the DEX maker caps the kernel validity the taker proposes...\n";
+
+        io::Reactor::Ptr mainReactor{ io::Reactor::create() };
+        io::Reactor::Scope scope(*mainReactor);
+
+        TestNode node;
+        TestWalletRig maker(createReceiverWalletDB(), [](auto) {});
+
+        auto getTipHeight = [&]()
+        {
+            Block::SystemState::Full tip;
+            return maker.m_WalletDB->get_History().get_Tip(tip) ? tip.get_Height() : Height(0);
+        };
+
+        // wait for the maker to have a tip
+        io::Timer::Ptr poll = io::Timer::create(*mainReactor);
+        poll->start(10, true, [&]() { if (getTipHeight()) mainReactor->stop(); });
+        io::Timer::Ptr timer = io::Timer::create(*mainReactor);
+        timer->start(5000, false, [mainReactor]() { mainReactor->stop(); });
+        mainReactor->run();
+
+        const Height hTip = getTipHeight();
+        WALLET_CHECK(hTip);
+
+        struct Probe :public DexSimpleSwapBuilder
+        {
+            using DexSimpleSwapBuilder::DexSimpleSwapBuilder;
+            Height Finalyze()
+            {
+                FinalyzeMaxHeight();
+                return m_Height.m_Max;
+            }
+        };
+
+        DexTransaction::Creator dexCreator(maker.m_WalletDB);
+        BaseTransaction::Creator& creator = dexCreator;
+
+        // what the taker's first message may carry: Lifetime and PeerMaxHeight
+        auto finalyze = [&](Height lifetime, Height hPeerMax)
+        {
+            auto pTx = creator.Create(BaseTransaction::TxContext(*maker.m_Wallet, *maker.m_Wallet, GenerateTxID()));
+            pTx->SetParameter(TxParameterID::IsSender, false);
+            pTx->SetParameter(TxParameterID::Lifetime, lifetime);
+            pTx->SetParameter(TxParameterID::PeerMaxHeight, hPeerMax);
+
+            auto pBld = std::make_shared<Probe>(*pTx);
+            Height hMax = pBld->Finalyze();
+            cout << "lifetime=" << lifetime << " peerMax=" << hPeerMax << " -> MaxHeight=" << hMax << " tip=" << hTip << endl;
+            return hMax;
+        };
+
+        WALLET_CHECK(finalyze(Rules::get().MaxKernelValidityDH, MaxHeight) == hTip + kDefaultTxLifetime); // long lifetime
+        WALLET_CHECK(finalyze(0, Height(1) << 62) == hTip + kDefaultTxLifetime); // no lifetime, far PeerMaxHeight
+        WALLET_CHECK(finalyze(50, MaxHeight) == hTip + 50); // a shorter one is kept
+    }
+#endif  // BEAM_ASSET_SWAP_SUPPORT
 
     void TestShieldedCoinTxID()
     {
@@ -5208,7 +5879,9 @@ void TestVouchers()
     addr.m_OwnID = 0;
     pDbSnd->saveAddress(addr);
 
-    sender.RequestVouchersFrom(receiver.m_MyAddr.m_BbsAddr, sender.m_MyAddr.m_BbsAddr, 15);
+    boost::optional<ShieldedTxo::Voucher> dummy;
+    twn->m_pListenSink = &sender; // the request listens on a fresh address of the sender
+    static_cast<INegotiatorGateway&>(sender).get_UniqueVoucher(receiver.m_MyAddr.m_BbsAddr, TxID{}, dummy); // none stored: requests them from the receiver
 
     io::Timer::Ptr timer = io::Timer::create(*mainReactor);
     timer->start(1000, true, []() { io::Reactor::get_Current().stop(); });
@@ -5987,6 +6660,17 @@ int main()
     TestClient();
     TestSendingWithWalletID();
     TestUnsolicitedSenderRole();
+    TestUnsolicitedSelfSplit();
+    TestIncomingTxLifetimeCap();
+#ifdef BEAM_ASSET_SWAP_SUPPORT
+    TestDexMakerLifetimeCap();
+#endif  // BEAM_ASSET_SWAP_SUPPORT
+    TestMalformedTxParameter();
+#ifdef BEAM_ATOMIC_SWAP_SUPPORT
+    TestSwapRedeemParamsNotSettable();
+    TestSwapOfferAccept();
+#endif // BEAM_ATOMIC_SWAP_SUPPORT
+    TestLateFailureReason();
     TestShieldedCoinTxID();
 
     TestMultiUserWallet();
@@ -6034,6 +6718,7 @@ int main()
     r.pForks[4].m_Height = 1;
     r.UpdateChecksum();
     TestAppShader1(r);
+    TestInvokeDataFromCaller(r);
     TestAppShader2(r);
     TestAppShader3(r);
     TestAppShader4(r);

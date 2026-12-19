@@ -1096,7 +1096,8 @@ struct NodeProcessor::MultiShieldedContext
 	}
 
 	bool IsValid(const TxVectors::Eternal&, Height, ECC::InnerProduct::BatchContext&, uint32_t iVerifier, uint32_t nTotal, ValidatedCache&);
-	void Prepare(const TxVectors::Eternal&, NodeProcessor&, Height);
+	// every window must end within the outputs confirmed before the tx/block. Returns false if one doesn't
+	bool Prepare(const TxVectors::Eternal&, NodeProcessor&, Height);
 
 private:
 
@@ -1223,26 +1224,27 @@ bool NodeProcessor::MultiShieldedContext::IsValid(const TxVectors::Eternal& txve
 	return wlk.Process(txve.m_vKernels);
 }
 
-void NodeProcessor::MultiShieldedContext::Prepare(const TxVectors::Eternal& txve, NodeProcessor& np, Height h)
+bool NodeProcessor::MultiShieldedContext::Prepare(const TxVectors::Eternal& txve, NodeProcessor& np, Height h)
 {
-	if (!Rules::get().IsPastFork_<3>(h))
-		return;
-
 	struct MyWalker
 		:public Walker
 	{
 		NodeProcessor* m_pProc;
+		bool m_SetState;
+		bool m_Ok = true;
 
 		bool OnKrn(const TxKernelShieldedInput& v) override
 		{
-			auto& hv = Cast::NotConst(v.m_NotSerialized.m_hvShieldedState);
-			// set it anyway, even if below HF3. This way the caching is more robust.
+			if (!v.m_WindowEnd || (v.m_WindowEnd > m_pProc->m_Extra.m_ShieldedOutputs))
+			{
+				// the window must be within the outputs confirmed before this tx/block: the list must not include their own outputs,
+				// which aren't written yet (in a block) or at all (in a tx), and the shielded state must be known
+				m_Ok = false;
+				return false;
+			}
 
-			auto nStatePos = v.m_WindowEnd - 1;
-			if (nStatePos < m_pProc->m_Extra.m_ShieldedOutputs)
-				m_pProc->get_DB().ShieldedStateRead(nStatePos, &hv, 1);
-			else
-				hv = Zero;
+			if (m_SetState)
+				m_pProc->get_DB().ShieldedStateRead(v.m_WindowEnd - 1, &Cast::NotConst(v.m_NotSerialized.m_hvShieldedState), 1);
 
 			return true;
 		}
@@ -1250,8 +1252,10 @@ void NodeProcessor::MultiShieldedContext::Prepare(const TxVectors::Eternal& txve
 	} wlk;
 
 	wlk.m_pProc = &np;
+	wlk.m_SetState = Rules::get().IsPastFork_<3>(h);
 
 	wlk.Process(txve.m_vKernels);
+	return wlk.m_Ok;
 }
 
 struct NodeProcessor::MultiAssetContext
@@ -1583,7 +1587,11 @@ struct NodeProcessor::MultiblockContext
 		for (const auto& pKrn : pShared->m_Body.m_vKernels)
 			pKrn->EnsureID();
 
-		m_Msc.Prepare(pShared->m_Body, m_This, pShared->m_Ctx.m_Height.m_Min);
+		if (!m_Msc.Prepare(pShared->m_Body, m_This, pShared->m_Ctx.m_Height.m_Min))
+		{
+			m_bFail = true;
+			return;
+		}
 
 		PushTasks(pShared, pShared->m_Ctx.m_Params);
 	}
@@ -4657,7 +4665,7 @@ bool NodeProcessor::BlockInterpretCtx::HandleKernelType(const TxKernelShieldedIn
 				return false;
 			}
 
-			if (!m_Proc.IsShieldedInPool(krn))
+			if (!m_Proc.IsShieldedInPool(krn, m_ShieldedOuts))
 			{
 				if (m_pTxErrorInfo)
 					*m_pTxErrorInfo << "Shielded inp oob";
@@ -5217,7 +5225,7 @@ bool NodeProcessor::IsShieldedInPool(const Transaction& tx)
 			if (krn.get_Subtype() != TxKernel::Subtype::ShieldedInput)
 				return true;
 
-			return m_pThis->IsShieldedInPool(Cast::Up<TxKernelShieldedInput>(krn));
+			return m_pThis->IsShieldedInPool(Cast::Up<TxKernelShieldedInput>(krn), 0);
 		}
 	} wlk;
 	wlk.m_pThis = this;
@@ -5225,13 +5233,18 @@ bool NodeProcessor::IsShieldedInPool(const Transaction& tx)
 	return wlk.Process(tx.m_vKernels);
 }
 
-bool NodeProcessor::IsShieldedInPool(const TxKernelShieldedInput& krn)
+bool NodeProcessor::IsShieldedInPool(const TxKernelShieldedInput& krn, uint32_t nOutsPending)
 {
 	const Rules& r = Rules::get();
 	if (!r.Shielded.Enabled)
 		return false;
 
-	if (krn.m_WindowEnd > m_Extra.m_ShieldedOutputs)
+	// the window ends within the confirmed outputs, less the pending ones of the tx/block being applied
+	if (!krn.m_WindowEnd)
+		return false;
+
+	assert(nOutsPending <= m_Extra.m_ShieldedOutputs);
+	if (krn.m_WindowEnd > m_Extra.m_ShieldedOutputs - nOutsPending)
 		return false;
 
 	if (!(krn.m_SpendProof.m_Cfg == r.Shielded.m_ProofMin))
@@ -5714,6 +5727,9 @@ Height NodeProcessor::BlockInterpretCtx::MyEvmProcessor::get_Height()
 
 bool NodeProcessor::BlockInterpretCtx::MyEvmProcessor::get_BlockHeader(BlockHeader& res, Height h)
 {
+	if (h > m_Bic.m_Height - 1)
+		return false; // get_HdrAt expects an existing height
+
 	Block::SystemState::Full s;
 	if (!m_Bic.m_Proc.get_HdrAt(s, h))
 		return false;
@@ -7252,9 +7268,7 @@ uint8_t NodeProcessor::ValidateTxContextEx(const Transaction& tx, const HeightRa
 		ECC::InnerProduct::BatchContextEx<4> bc;
 		MultiShieldedContext msc;
 
-		msc.Prepare(tx, *this, h);
-
-		bool bValid = msc.IsValid(tx, h, bc, 0, 1, m_ValCache);
+		bool bValid = msc.Prepare(tx, *this, h) && msc.IsValid(tx, h, bc, 0, 1, m_ValCache);
 		if (bValid)
 		{
 			msc.Calculate(bc.m_Sum, *this);

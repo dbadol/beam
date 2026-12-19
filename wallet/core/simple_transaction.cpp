@@ -125,7 +125,6 @@ namespace beam::wallet
         case TxParameterID::AssetID:
         case TxParameterID::Fee:
         case TxParameterID::MinHeight:
-        case TxParameterID::MaxHeight:
         case TxParameterID::Message:
         case TxParameterID::Lifetime:
         case TxParameterID::PaymentConfirmation:
@@ -160,7 +159,20 @@ namespace beam::wallet
     {
         if (!m_TxBuilder)
         {
-            m_TxBuilder = IsSelfTx() ?
+            bool isSelfTx = IsSelfTx();
+            if (isSelfTx)
+            {
+                // a split is always started locally. An incoming tx whose PeerAddr is one of our own addresses must not become one
+                bool isInitiator = true; // txs created before IsInitiator existed are local
+                GetParameter(TxParameterID::IsInitiator, isInitiator);
+                if (!isInitiator)
+                {
+                    OnFailed(TxFailureReason::InvalidState, false);
+                    return;
+                }
+            }
+
+            m_TxBuilder = isSelfTx ?
                 make_shared<SimpleTxBuilder>(*this, kDefaultSubTxID) :
                 make_shared<MyBuilder>(*this, kDefaultSubTxID);
         }
@@ -309,6 +321,8 @@ namespace beam::wallet
 
                 builder.FinalyzeTx();
 
+                // from here on the tx may reach the chain: a peer failure message must not fail it anymore (CheckExternalFailures)
+                UpdateTxDescription(TxStatus::Registering);
                 GetGateway().register_tx(GetTxID(), builder.m_pTransaction);
                 SetState(State::Registration);
                 return;

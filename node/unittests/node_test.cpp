@@ -1131,6 +1131,21 @@ namespace beam
 
 		const Height hIncubation = 3; // artificial incubation period for outputs.
 
+		{
+			// a shielded input's window must end within the outputs confirmed before its tx/block
+			TxKernelShieldedInput krn;
+			krn.m_SpendProof.m_Cfg = Rules::get().Shielded.m_ProofMin;
+			TxoID nOuts = np.m_Extra.m_ShieldedOutputs;
+
+			krn.m_WindowEnd = nOuts;
+			verify_test(np.IsShieldedInPool(krn, 0) == (nOuts > 0));
+			if (nOuts)
+				verify_test(!np.IsShieldedInPool(krn, 1)); // a pending output of the same tx/block doesn't extend the window
+
+			krn.m_WindowEnd = nOuts + 1;
+			verify_test(!np.IsShieldedInPool(krn, 0));
+		}
+
 		for (Height h = 1; h <= 96; h++)
 		{
 			while (true)
@@ -3874,6 +3889,43 @@ namespace beam
 			verify_test(cwp.IsValid(&sTip));
 			verify_test(sRoot == sTip);
 		}
+
+		// The work above any valid block must be at least 1/8 of its difficulty, whether the proof samples consecutive blocks or not
+		for (uint32_t iVariant = 0; iVariant < 3; iVariant++)
+		{
+			MiniBlockChain cc2;
+
+			Difficulty d;
+			d.m_Packed = 20 << Difficulty::s_MantissaBits; // 2^20
+			for (uint32_t i = 0; i < 1000; i++)
+				cc2.Add(&d);
+
+			switch (iVariant)
+			{
+			case 0:
+				// the biggest drop the DA can produce (4x), then more blocks at that difficulty: valid
+				d.m_Packed = 18 << Difficulty::s_MantissaBits;
+				for (uint32_t i = 0; i < 50; i++)
+					cc2.Add(&d);
+				break;
+
+			default:
+				// almost free headers, the last one a bit harder. Variant 1: many, the proof skips them and lands on the last valid block.
+				// Variant 2: few, they're all in the proof
+				d.m_Packed = 0; // 1
+				for (uint32_t i = 0; i < ((1 == iVariant) ? 200U : 3U); i++)
+					cc2.Add(&d);
+
+				d.m_Packed = 4 << Difficulty::s_MantissaBits; // 16
+				cc2.Add(&d);
+			}
+
+			Block::ChainWorkProof cwp2;
+			cwp2.m_hvRootLive = cc2.m_hvLive;
+			cwp2.Create(cc2.m_Source, cc2.m_vStates.back().m_Hdr);
+
+			verify_test(cwp2.IsValid() == !iVariant);
+		}
 	}
 
 	void RaiseNumberTo(Node& node, Block::Number h)
@@ -4023,11 +4075,20 @@ namespace beam
 
 				net.BbsSubscribe(m_LastBbsChannel, 0, this);
 
+				// headers of a range: exactly the requested heights, bottom up
 				RequestEnumHdrs::Ptr pHdrs(new RequestEnumHdrs);
-				pHdrs->m_Msg.m_Height.m_Min = 0;
-				pHdrs->m_Msg.m_Height.m_Max = MaxHeight; // result should be truncated
+				pHdrs->m_Msg.m_Height.m_Min = 5;
+				pHdrs->m_Msg.m_Height.m_Max = 20;
 
 				net.PostRequest(*pHdrs, *this);
+				m_nProofsExpected++;
+
+				// the whole chain: clipped to [1, tip]
+				RequestEnumHdrs::Ptr pHdrsAll(new RequestEnumHdrs);
+				pHdrsAll->m_Msg.m_Height.m_Min = 0;
+				pHdrsAll->m_Msg.m_Height.m_Max = MaxHeight;
+
+				net.PostRequest(*pHdrsAll, *this);
 				m_nProofsExpected++;
 
 				{
@@ -4042,7 +4103,29 @@ namespace beam
 				io::Reactor::get_Current().run();
 				KillTimer();
 
-				verify_test(!pHdrs->m_vStates.empty());
+				VerifyHdrs(pHdrs->m_vStates, 5, 20);
+				VerifyHdrs(pHdrsAll->m_vStates, 1, MaxHeight);
+			}
+
+			void VerifyHdrs(const std::vector<Block::SystemState::Full>& v, Height h0, Height h1)
+			{
+				// consecutive heights from h0, up to h1 or the tip, whichever is lower. Heights equal numbers here (FakePoW)
+				verify_test(!m_Hist.m_Map.empty());
+				if (m_Hist.m_Map.empty())
+					return;
+
+				Height hTip = m_Hist.m_Map.rbegin()->first;
+				verify_test(!v.empty() && (v.front().get_Height() == h0));
+
+				for (size_t i = 0; i < v.size(); i++)
+					verify_test(v[i].get_Height() == h0 + i);
+
+				if (!v.empty())
+				{
+					verify_test(v.back().get_Height() <= std::min(h1, hTip));
+					if (h1 <= hTip)
+						verify_test(v.back().get_Height() == h1);
+				}
 			}
 		};
 

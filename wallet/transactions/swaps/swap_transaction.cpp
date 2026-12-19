@@ -165,6 +165,20 @@ namespace beam::wallet
         return res;
     }
 
+    TxParameters PrepareSwapTxParamsForAccept(const TxParameters& offer)
+    {
+        // an offer is data from its maker: anything beyond its public fields (state, secrets, keys) would steer our swap
+        auto res = PrepareSwapTxParamsForTokenization(offer);
+        res.SetParameter(TxParameterID::CreateTime, getTimestamp());
+        res.SetParameter(TxParameterID::IsInitiator, true);
+        res.DeleteParameter(TxParameterID::IsSender);
+        if (auto isBeamSide = res.GetParameter<bool>(TxParameterID::AtomicSwapIsBeamSide); isBeamSide)
+        {
+            res.SetParameter(TxParameterID::IsSender, *isBeamSide);
+        }
+        return res;
+    }
+
     TxParameters CreateSwapTransactionParameters(
         const boost::optional<TxID>& oTxId /*= boost::none*/)
     {
@@ -244,8 +258,8 @@ namespace beam::wallet
             case TxParameterID::PeerPublicNonce:
             case TxParameterID::PeerSignature:
                 return true;
-            case TxParameterID::PeerLockImage:
-                return isTxOwner && !isTxOwner.get();
+            // PeerLockImage (hashlock scheme) is not accepted from the peer: no second side enables that scheme
+            // (EthereumSide::IsHashLockScheme is false), and receiving it alone switched IsHashlockScheme() on
             default:
                 return false;
         }
@@ -1478,6 +1492,8 @@ namespace beam::wallet
         if (IsHashlockScheme())
         {
             TxKernelStd::Ptr pKrn = GetMandatoryParameter<TxKernelStd::Ptr>(TxParameterID::Kernel, SubTxIndex::BEAM_REDEEM_TX);
+            if (!pKrn->m_pHashLock)
+                throw TransactionFailedException(true, TxFailureReason::InvalidTransaction); // the on-chain redeem kernel carries no hashlock
             SetParameter(TxParameterID::PreImage, pKrn->m_pHashLock->m_Value, false, SubTxIndex::BEAM_REDEEM_TX);
         }
         else

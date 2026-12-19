@@ -1001,10 +1001,16 @@ namespace bvm2 {
 	{
 		return OnHost_Memcmp(get_AddrR(p1, size), get_AddrR(p2, size), size);
 	}
+	// memcmp and strcmp define only the sign of the result, its value depends on the C library and the code path
+	static int32_t CmpSign(int n)
+	{
+		return (n > 0) - (n < 0);
+	}
+
 	BVM_METHOD_HOST(Memcmp)
 	{
 		DischargeMemOp(size);
-		return static_cast<int32_t>(memcmp(p1, p2, size));
+		return CmpSign(memcmp(p1, p2, size));
 	}
 
 	BVM_METHOD(Memis0)
@@ -1054,7 +1060,7 @@ namespace bvm2 {
 	BVM_METHOD_VIA_HOST(Strcmp)
 	BVM_METHOD_HOST(Strcmp)
 	{
-		return static_cast<int32_t>(strcmp(sz1, sz2));
+		return CmpSign(strcmp(sz1, sz2));
 	}
 
 	BVM_METHOD(StackAlloc)
@@ -1084,12 +1090,12 @@ namespace bvm2 {
 
 		uint32_t nSizeOld = m_LinearMem.n;
 		uint32_t nReserve = m_Heap.get_UnusedAtEnd(nSizeOld);
-		assert(nReserve < size);
+		assert(nReserve < size || !size); // size==0 fails only if there are no free blocks at all
 		uint32_t nSizeNew = nSizeOld + size - nReserve;
 
 		uint32_t nHeapMax = get_HeapLimit();
-		if (nHeapMax < nSizeNew)
-			return false;
+		if ((nHeapMax < nSizeNew) || (nHeapMax <= nSizeOld))
+			return false; // the 2nd condition matters only for size==0: the heap must actually grow
 
 		// grow
 		std::setmax(nSizeNew, 0x1000U); // 4K 
@@ -1192,6 +1198,13 @@ namespace bvm2 {
 		Exc::Test(m_mapAllocated.end() != it);
 
 		auto& e = it->get_ParentObj();
+		if (!e.m_Size.m_Key)
+		{
+			// zero-size allocation. It covers no memory, and is never put in the free maps: TryMerge would find the entry itself
+			Delete(e, false);
+			return;
+		}
+
 		Remove(e, false);
 		Insert(e, true);
 

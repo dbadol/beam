@@ -175,6 +175,14 @@ namespace beam::wallet
 #undef THE_MACRO
 
         m_MessageEndpoints.clear();
+
+        if (m_HftSubscribed)
+        {
+            // the subscription ends with the endpoint, a tx destroyed later has nothing left to release
+            m_HftSubscribed = 0;
+            m_NodeEndpoint->DependentSubscribe(false);
+        }
+
         m_NodeEndpoint = nullptr;
 
         // save voucher request manager state
@@ -1109,6 +1117,13 @@ namespace beam::wallet
             {
                 std::vector<ShieldedTxo::Voucher> res;
                 msg.GetParameter(TxParameterID::ShieldedVoucherList, res);
+                if (!HasVoucherRequest(msg.m_From, myID))
+                {
+                    // m_From is not authenticated: only a response to a request we sent, to the address we sent it from, is consumed
+                    BEAM_LOG_WARNING() << "Unexpected voucher response from " << std::to_string(msg.m_From);
+                    return;
+                }
+
                 if (res.empty())
                 {
                     BEAM_LOG_WARNING() << "Received an empty voucher list";
@@ -1201,6 +1216,15 @@ namespace beam::wallet
         SendSpecialMsg(peerID, msgOut);
     }
 
+    bool Wallet::HasVoucherRequest(const WalletID& peerID, const WalletID& ownAddr) const
+    {
+        VoucherManager::Request::Target key;
+        key.m_Value = peerID;
+
+        auto it = m_VoucherManager.m_setTrg.find(key);
+        return (m_VoucherManager.m_setTrg.end() != it) && (it->get_ParentObj().m_OwnAddr == ownAddr);
+    }
+
     void Wallet::OnVouchersFrom(const WalletAddress& addr, const WalletID& ownAddr, std::vector<ShieldedTxo::Voucher>&& res)
     {
         VoucherManager::Request::Target key;
@@ -1252,7 +1276,17 @@ namespace beam::wallet
         else
         {
             if (!(pFrom && (pFrom == m_pBlockedForTxs)))
-                OnTransactionMsg(myID, msg);
+            {
+                try
+                {
+                    OnTransactionMsg(myID, msg);
+                }
+                catch (const std::exception& exc)
+                {
+                    // a bad peer message must not propagate into the node connection and drop it
+                    BEAM_LOG_WARNING() << msg.m_TxID << " Tx msg failed: " << exc.what();
+                }
+            }
         }
     }
 
@@ -2517,11 +2551,8 @@ namespace beam::wallet
         m_ssHandler = nullptr;
     }
 
-    void Wallet::OnTransactionMsg(const WalletID& myID, const SetTxParameter& msg)
+    void Wallet::ExtendAddressExpiration(const WalletID& myID)
     {
-        //
-        // Extend Auto addresses
-        //
         if (auto addr = m_WalletDB->getAddress(myID); addr)
         {
             if (!addr->isPermanent())
@@ -2530,10 +2561,25 @@ namespace beam::wallet
                 m_WalletDB->saveAddress(*addr);
             }
         }
+    }
+
+    void Wallet::OnTransactionMsg(const WalletID& myID, const SetTxParameter& msg)
+    {
+        // the address expiration is extended once the message is accepted for a tx, not for any decryptable message
 
         //
         // Process transaction request
         //
+        for (const auto& p : msg.m_Parameters)
+        {
+            // parameters are stored as blobs and parsed later by everything that reads the tx; a malformed one must not reach the DB
+            if (!IsValidTxParameterBlob(p.first, p.second))
+            {
+                BEAM_LOG_WARNING() << msg.m_TxID << " Incoming tx with malformed parameter " << static_cast<int>(p.first) << " rejected";
+                return;
+            }
+        }
+
         auto it = m_ActiveTransactions.find(msg.m_TxID);
         if (it != m_ActiveTransactions.end())
         {
@@ -2556,6 +2602,8 @@ namespace beam::wallet
                 pTx->SetParameter(TxParameterID::PeerAddr, msg.m_From, false);
             }
 
+            ExtendAddressExpiration(myID);
+
             if (ApplyTransactionParameters(pTx, msg.m_Parameters, false))
                 UpdateTransaction(pTx);
 
@@ -2573,6 +2621,13 @@ namespace beam::wallet
         if (msg.m_Type == TxType::AtomicSwap)
         {
             // we don't create swap from SBBS message
+            return;
+        }
+
+        if (auto fromAddr = m_WalletDB->getAddress(msg.m_From); fromAddr && fromAddr->isOwn())
+        {
+            // m_From is not authenticated. A tx "from" one of our own addresses would be treated as a self tx (split) and spend our coins
+            BEAM_LOG_WARNING() << msg.m_TxID << " Incoming tx from our own address rejected";
             return;
         }
 
@@ -2643,6 +2698,8 @@ namespace beam::wallet
                 ByteBuffer message(address->m_label.begin(), address->m_label.end());
                 pTx->SetParameter(TxParameterID::Message, message);
             }
+
+            ExtendAddressExpiration(myID);
 
             MakeTransactionActive(pTx);
             ApplyTransactionParameters(pTx, msg.m_Parameters, false);

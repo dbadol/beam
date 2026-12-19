@@ -279,6 +279,9 @@ bool Node::Wanted::Add(const KeyType& key)
 	if (m_set.end() != it)
 		return false; // already waiting for it
 
+	if (m_lst.size() >= s_MaxItems)
+		Delete(m_lst.front()); // the oldest key gives way, it is no longer re-requested on timeout; a received item is processed either way
+
 	bool bEmpty = m_lst.empty();
 
 	Item* p = new Item;
@@ -2164,11 +2167,20 @@ void Node::Peer::OnMsg(proto::EnumHdrs&& msg)
 	hr.Intersect(msg.m_Height);
 	if (!hr.IsEmpty())
 	{
-		m_This.m_Processor.FindAtivePastHeight(sid, hr.m_Min);
-		auto num1 = m_This.m_Processor.FindAtivePastHeight(hr.m_Max);
+		// SendHdrs walks back from the top of the range. If the range is too big - keep its bottom part
+		auto& p = m_This.m_Processor;
+		auto num0 = p.FindAtivePastHeight(hr.m_Min);
+		p.FindAtivePastHeight(sid, hr.m_Max);
 
-		uint64_t dn = num1.v - sid.m_Number.v + 1;
-		nCount = (dn > proto::g_HdrPackMaxSize) ? proto::g_HdrPackMaxSize : static_cast<uint32_t>(dn);
+		uint64_t dn = sid.m_Number.v - num0.v + 1;
+		if (dn > proto::g_HdrPackMaxSize)
+		{
+			nCount = proto::g_HdrPackMaxSize;
+			sid.m_Number.v = num0.v + nCount - 1;
+			sid.m_Row = p.FindActiveAtStrict(sid.m_Number);
+		}
+		else
+			nCount = static_cast<uint32_t>(dn);
 	}
 	else
 	{
@@ -2517,6 +2529,18 @@ void Node::Peer::OnMsg(proto::NewTransaction&& msg)
 	if (!msg.m_Transaction)
 		ThrowUnexpected(); // our deserialization permits NULL Ptrs.
 	// However the transaction body must have already been checked for NULLs
+
+	if (msg.m_Transaction->get_Reader().get_SizeNetto() > Rules::get().MaxBodySize)
+	{
+		// can't fit a block, not worth validating or queueing
+		if (!(Flags::PiRcvd & m_Flags))
+		{
+			proto::Status msgOut;
+			msgOut.m_Value = proto::TxStatus::LimitExceeded;
+			Send(msgOut);
+		}
+		return;
+	}
 
 	// Change in protocol!
 	// Historically the node replied with proto::Status message for transactions in stem phase only, for fluff phase no reply was necessary.
@@ -4045,7 +4069,7 @@ void Node::Peer::OnMsg(proto::BbsMsg&& msg)
 	uint64_t id = db.BbsIns(wlk.m_Data);
 	m_This.m_Bbs.m_W.Delete(wlk.m_Data.m_Key);
 
-	std::setmax(m_This.m_Bbs.m_HighestPosted_s, msg.m_TimePosted);
+	std::setmax(m_This.m_Bbs.m_HighestPosted_s, std::min(msg.m_TimePosted, t)); // a message stamped ahead of time must not make older ones undeliverable
 	m_This.m_Bbs.m_Totals.m_Count++;
 	m_This.m_Bbs.m_Totals.m_Size += wlk.m_Data.m_Message.n;
 
@@ -4147,6 +4171,10 @@ void Node::Peer::OnMsg(proto::BbsSubscribe&& msg)
 
 	if (msg.m_On)
 	{
+		// a wallet listens on at most s_MaxWalletChannels plus the few system channels
+		if (m_Subscriptions.size() >= proto::Bbs::s_MaxWalletChannels + 16)
+			ThrowUnexpected();
+
 		Bbs::Subscription* pS = new Bbs::Subscription;
 		pS->m_pPeer = this;
 

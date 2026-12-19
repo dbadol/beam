@@ -183,8 +183,14 @@ EventsExtractor2::Handler::~Handler()
 		Delete(m_lstPending.front());
 }
 
-void EventsExtractor2::Handler::Delete(Request& r)
+void EventsExtractor2::Handler::Delete(RequestProof& r)
 {
+	if (r.m_pSubRequest)
+	{
+		r.m_pSubRequest->m_pTrg = nullptr;
+		r.m_pSubRequest.reset();
+	}
+
 	m_lstPending.erase(RequestList::s_iterator_to(r));
 	r.m_pTrg = nullptr;
 	r.Release();
@@ -194,28 +200,105 @@ void EventsExtractor2::Handler::OnComplete(proto::FlyClient::Request& r)
 {
 	assert(this == r.m_pTrg);
 
-	assert(r.get_Type() == proto::FlyClient::Request::Type::ContractLogProof);
-	auto& req = Cast::Up<Request>(r);
+	switch (r.get_Type())
+	{
+	case proto::FlyClient::Request::Type::EnumHdrs:
+		OnCompleteEx(Cast::Up<RequestHdr>(r));
+		break;
 
-	Merkle::Hash hv;
-	Block::get_HashContractLog(hv, get_ParentObj().m_Key, req.m_Event, req.m_Msg.m_Pos.m_Pos);
+	case proto::FlyClient::Request::Type::HdrProof:
+		OnCompleteEx(Cast::Up<RequestHdrProof>(r));
+		break;
 
-	Block::SystemState::Full sTip;
-	get_ParentObj().get_Hist().get_Tip(sTip);
-	sTip.IsValidProofLog(hv, req.m_Res.m_Proof);
-
-	// confirmed
-	r.m_pTrg = nullptr;
+	default:
+		assert(false);
+		// no break;
+	case proto::FlyClient::Request::Type::ContractLogProof:
+		OnCompleteEx(Cast::Up<RequestProof>(r));
+	}
 
 	while (!m_lstPending.empty())
 	{
 		auto& x = m_lstPending.front();
-		if (x.m_pTrg)
+		if (x.m_pTrg || x.m_pSubRequest)
 			break;
 
 		get_ParentObj().OnEvent2(x.m_Msg.m_Pos, std::move(x.m_Event));
 		Delete(x);
 	}
+}
+
+void EventsExtractor2::Handler::OnCompleteEx(RequestHdr& req)
+{
+	assert(req.m_pParent);
+	auto& rParent = *req.m_pParent;
+
+	if (!req.m_vStates.empty())
+	{
+		auto& s = req.m_vStates.front();
+		if (s.get_Height() == req.m_Msg.m_Height.m_Min)
+		{
+			rParent.m_Hdr = std::move(s);
+			rParent.m_pSubRequest.reset(); // safe, FlyClient still keeps our ref
+
+			auto* pReq2 = new Handler::RequestHdrProof;
+			rParent.m_pSubRequest = pReq2;
+			pReq2->m_pParent = &rParent;
+			pReq2->m_Msg.m_Number = req.m_vStates.back().m_Number;
+			pReq2->m_vStates.swap(req.m_vStates);
+
+			get_ParentObj().m_Network.PostRequest(*pReq2, *this);
+			return;
+		}
+	}
+
+	BEAM_LOG_ERROR() << "Bridge L1 event at " << rParent.m_Msg.m_Pos.m_Height << ":" << rParent.m_Msg.m_Pos.m_Pos << " can't fetch hdr";
+	Delete(rParent);
+}
+
+void EventsExtractor2::Handler::OnCompleteEx(RequestHdrProof& req)
+{
+	assert(req.m_pParent);
+	auto& rParent = *req.m_pParent;
+
+	if (!req.m_Res.m_Proof.empty())
+	{
+		Block::SystemState::Full sTip;
+		get_ParentObj().get_Hist().get_Tip(sTip);
+
+		Block::SystemState::ID id;
+		req.m_vStates.back().get_ID(id);
+
+		if (sTip.IsValidProofState(id, req.m_Res.m_Proof))
+		{
+			get_ParentObj().get_Hist().AddStates(&req.m_vStates.front(), req.m_vStates.size());
+
+			rParent.m_pSubRequest.reset(); // safe, FlyClient still keeps our ref
+
+			get_ParentObj().m_Network.PostRequest(rParent, *this);
+			return;
+		}
+	}
+
+	BEAM_LOG_ERROR() << "Bridge L1 event at " << rParent.m_Msg.m_Pos.m_Height << ":" << rParent.m_Msg.m_Pos.m_Pos << " not confirmed";
+	Delete(rParent);
+}
+
+void EventsExtractor2::Handler::OnCompleteEx(RequestProof& req)
+{
+	Merkle::Hash hv;
+	Block::get_HashContractLog(hv, get_ParentObj().m_Key, req.m_Event, req.m_Msg.m_Pos.m_Pos);
+
+	if (!req.m_Hdr.IsValidProofLog(hv, req.m_Res.m_Proof))
+	{
+		// the L1 node served an event that isn't in that block's log tree: it is not imported
+		BEAM_LOG_ERROR() << "Bridge L1 event at " << req.m_Msg.m_Pos.m_Height << ":" << req.m_Msg.m_Pos.m_Pos << " failed proof verification";
+		Delete(req);
+		return;
+	}
+
+	// confirmed
+	req.m_pTrg = nullptr;
 }
 
 void EventsExtractor2::OnEvent(const Blob& val)
@@ -232,7 +315,7 @@ void EventsExtractor2::OnEvent(const Blob& val)
 	}
 	else
 	{
-		auto* pReq = new Handler::Request;
+		auto* pReq = new Handler::RequestProof;
 		m_Handler.m_lstPending.push_back(*pReq);
 		pReq->AddRef();
 
@@ -240,7 +323,18 @@ void EventsExtractor2::OnEvent(const Blob& val)
 		pReq->m_Msg.m_Pos = m_posLast;
 
 		if (Kind::ProofNeeded == kind)
-			m_Network.PostRequest(*pReq, m_Handler);
+		{
+			if (get_Hist().get_At(pReq->m_Hdr, m_posLast.m_Height))
+				m_Network.PostRequest(*pReq, m_Handler);
+			else
+			{
+				auto* pReq2 = new Handler::RequestHdr;
+				pReq->m_pSubRequest = pReq2;
+				pReq2->m_pParent = pReq;
+				pReq2->m_Msg.m_Height = m_posLast.m_Height;
+				m_Network.PostRequest(*pReq2, m_Handler);
+			}
+		}
 	}
 }
 
@@ -577,9 +671,8 @@ void L2Bridge::Init(Params&& pars)
 	p1.m_hDelay = pars.m_hDelay;
 	p1.m_Addr = std::move(pars.m_Addr);
 
+	// the last imported event. The extractor's m_posLast is the last handled position, it resumes right after it
 	p1.m_Pos0 = m_Node.get_Processor().get_DB().BridgeGetLastPos();
-	p1.m_Pos0.m_Height++;
-	p1.m_Pos0.m_Pos = 0;
 
 	p1.m_pSkBbs = &m_Node.m_Keys.m_Validator.m_sk;
 	p1.m_Channel = ChannelFromPeerID(m_Node.m_Keys.m_Validator.m_Addr);
