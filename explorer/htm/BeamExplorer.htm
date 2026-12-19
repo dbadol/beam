@@ -159,6 +159,7 @@
     --color_metadata: #505050;
     --color_metadata_assetname: #505050;
     --color_metadata_assetname_AMML: #707070;
+    --color_aid: #606060;
     --color_hash: #505050;
     --color_more: #ddd;
     --color_more_in_collapsible: #17204e;
@@ -310,6 +311,7 @@
     --color_metadata: #505050;
     --color_metadata_assetname: #505050;
     --color_metadata_assetname_AMML: #808080;
+    --color_aid: #606060;
     --color_hash: #505050;
     --color_more: #17204e;
     --color_more_in_collapsible: #17204e;
@@ -565,6 +567,11 @@
   }
   .assetName a {
     color: var(--color_text); /* Keep links in same color */
+  }
+  .aid {
+    font-size: 1.2rem;
+    color: var(--color_aid);
+    white-space: nowrap; /* Don't wrap text */
   }
   .bool {
     font-family: "Lucida Console", ui-monospace, monospace;
@@ -2181,6 +2188,10 @@
     return AddClass(MakeRef(UrlSelf('asset', { id: aid }), 'Asset-' + safeAid), 'assetName');
   }
 
+  function MakeAid(aid) {
+    return AddClass('(id:' + escapeHtml(aid) + ')', 'aid');
+  }
+
   function MakeCid(cid) {
     const safeCid = escapeHtml(cid);
     return AddClass(MakeRef(UrlSelf('contract', { id: cid }), safeCid), 'cid', 'title="' + safeCid + '"');
@@ -3133,11 +3144,11 @@
             + '</tr></thead>';
       for (const o of jData) {
         text += '<tr>'
-              + MakeCellRA(MakeAmountClr(o.send_amount) + ' ' + escapeHtml(o.send_currency) + ' (' + escapeHtml(o.send_asset_id) + ')')
-              + MakeCellRA(MakeAmountClr(o.receive_amount) + ' ' + escapeHtml(o.receive_currency) + ' (' + escapeHtml(o.receive_asset_id) + ')')
-              + MakeCell(formatTimestamp(o.create_time, 'local'))
-              + MakeCell(formatTimestamp(o.expire_time, 'local'))
-              + MakeCell(escapeHtml(o.id))
+              + MakeCellRA(MakeAmountClr(o.send_amount) + ' ' + escapeHtml(o.send_currency) + ' ' + MakeAid(o.send_asset_id))
+              + MakeCellRA(MakeAmountClr(o.receive_amount) + ' ' + escapeHtml(o.receive_currency) + ' ' + MakeAid(o.receive_asset_id))
+              + MakeCell(MakeTime(o.create_time))
+              + MakeCell(MakeTime(o.expire_time))
+              + MakeCell(MakeBlob(o.id))
               + '</tr>';
       }
       text += '</table>';
@@ -3165,14 +3176,18 @@
 
   function DisplayAssetSwapTotals() { // Query node for Asset Swap totals and display them in existing 'div'
     const jData = JSON.parse(this.responseText);
-    let text = '<table class="dataTable" border="1" cellspacing="0"><thead><tr>'
+    let text = '';
+    if (jData.total_offers_count != null) {
+      text += '<p>Total offers count: ' + escapeHtml(jData.total_offers_count) + '</p>';
+    }
+    text += '<table class="dataTable" border="1" cellspacing="0"><thead><tr>'
           + '<th><span class="th">Asset</span></th>'
           + '<th><span class="th">Offered</span></th>'
           + '<th><span class="th">Wanted</span></th>'
           + '</tr></thead>';
     for (const a of jData.assets) {
       text += '<tr>'
-            + MakeCell(escapeHtml(a.currency) + ' (' + escapeHtml(a.asset_id) + ')')
+            + MakeCell(escapeHtml(a.currency) + ' ' + MakeAid(a.asset_id))
             + MakeCellAmount(a.amount_offered)
             + MakeCellAmount(a.amount_wanted)
             + '</tr>';
