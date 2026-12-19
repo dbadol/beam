@@ -3099,29 +3099,24 @@
     const el = document.getElementById('divSwapTotals'); // Check the div still exists
     if (!el) return;
 
-    const keys = Object.keys(jData);
-    if (keys.length === 0) {
-      el.innerHTML = '<p class="noDataText">(none)</p>';
-      return;
+    let text = '';
+    if (jData.total_swaps_count != null) {
+      text += '<p>Total swaps count: ' + escapeHtml(jData.total_swaps_count) + '</p>';
     }
 
-    // Put 'total_swaps_count' in first position if present
-    const countKey = 'total_swaps_count';
-    const countIndex = keys.indexOf(countKey);
-    if (countIndex > 0) {
-      keys.splice(countIndex, 1); // Remove it from its position...
-      keys.unshift(countKey); // ...then add it to the top
-    }
-
-    // Display totals as a headerless table with formatted labels and amounts
-    let text = '<table class="dataTable" border="1" cellspacing="0">';
-    for (const key of keys) {
-      let label = key.replace(/_/g, ' '); // Remove the underscores
-      if (key !== countKey) {
-        label = label.replace(/^(\S+)/, w => w.toUpperCase()); // Put the currency (first word) in uppercase
-      }
-      const valueCell = (key === countKey) ? MakeCellRA(escapeHtml(jData[key])) : MakeCellAmount(jData[key]);
-      text += '<tr>' + MakeCell(escapeHtml(label)) + valueCell + '</tr>';
+    // Display totals as a table with uppercase currency names and formatted amounts
+    text += '<table class="dataTable" border="1" cellspacing="0"><thead><tr>'
+          + '<th><span class="th">Currency</span></th>'
+          + '<th><span class="th">Offered</span></th>'
+          + '</tr></thead>';
+    for (const key of Object.keys(jData)) {
+      if (key === 'total_swaps_count') continue;
+      let currency = key.split('_')[0].toUpperCase();
+      if (currency === 'BEAMS') { currency = 'BEAM'; }
+      text += '<tr>'
+            + MakeCell(escapeHtml(currency))
+            + MakeCellAmount(jData[key])
+            + '</tr>';
     }
     text += '</table>';
     el.innerHTML = text;
