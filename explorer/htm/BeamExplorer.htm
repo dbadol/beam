@@ -778,9 +778,9 @@
   .divTableStatus, #divTableBlocks {
     /* These div are just a dirty hack added to wrap and identify some special types of generic tables... */
   }
-  /* Alternate row colors of data tables (...although the colors get mixed up when the table is filtered!) */
-  .dataTable tbody > tr:nth-child(odd) { background-color: var(--color_table_row_odd); }
-  .dataTable tbody > tr:nth-child(even) { background-color: var(--color_table_row_even); }
+  /* Alternate row colors of *visible* rows in data tables (:where() is ok for Chrome 120, and *= means "contains") */
+  .dataTable tbody > tr:nth-child(odd of :where(:not([style*="collapse"]))) { background-color: var(--color_table_row_odd); }
+  .dataTable tbody > tr:nth-child(even of :where(:not([style*="collapse"]))) { background-color: var(--color_table_row_even); }
   /* Highlight when hover on main rows (for certain tables only) */
   .tableUTXO tbody > tr:hover, .tableKernels tbody > tr:hover,
   .tableOwned_full tbody > tr:hover, .tableFunds_full tbody > tr:hover,
