@@ -12,7 +12,7 @@
   General rules for developement:
   - Everything is kept in one single standalone file, without external dependencies.
   - No cookies, no trackers. Only local storage to remember user's preferences.
-  - Vanilla HTML/JS/CSS compatible with Chrome 83 (to allow using it as a Beam Wallet DApp).
+  - Vanilla HTML/JS/CSS compatible with Chrome 120 (and modern Firefox and Safari).
   - 'use strict' in all <script> blocks to force safer javascript (e.g. no undeclared variables, etc.).
   - Quotes are double for HTML and single for JS (and backticks to allow using both, multilines and variable substitutions).
   - Rule of thumb: 'undefined' is set by the computer (multiple causes) while 'null' is set by the developer (= no value by choice). We use 'value == null' to check both.
@@ -123,7 +123,7 @@
     height: 100%; /* Copied from the DEX dApp */
     scroll-behavior: smooth;
   }
-  body:has(dialog:modal) { overflow: hidden; } /* Blocks scrolling when dialog is on (but doesn't work in Chrome 83) */
+  body:has(dialog:modal) { overflow: hidden; } /* Blocks scrolling when dialog is on (Ok in Chrome 120) */
   :root {
     /* Round corners */
     --round-corner-radius: 5px;
@@ -4221,7 +4221,7 @@
     text += `  <div class="selectRows"><label title="Number of contract calls to display (2000 max)">
                  <span class="labelRows">Max rows: </span>
                  <input type="number" class="nbrRows" id="nbrRows" list="nbrOfRows" autocomplete="off" min="1" max="2000" step="1" size="4" value="" placeholder="${g_nMaxTxs}">
-                 <datalist id="nbrOfRows"> <!-- Does not seem to work in Chrome 83 -->
+                 <datalist id="nbrOfRows"> <!-- Ok in Chrome 120 -->
                    <option value="100">100 (default)</option>
                    <option value="200">200</option>
                    <option value="500">500</option>
@@ -4275,7 +4275,7 @@
     text += `  <div class="selectRows"><label title="Number of events to display (2000 max)">
                  <span class="labelRows">Max rows: </span>
                  <input type="number" class="nbrRows" id="nbrRows" list="nbrOfRows" autocomplete="off" min="1" max="2000" step="1" size="4" value="" placeholder="${g_nMaxOps}">
-                 <datalist id="nbrOfRows"> <!-- Does not seem to work in Chrome 83 -->
+                 <datalist id="nbrOfRows"> <!-- Ok in Chrome 120 -->
                    <option value="100">100 (default)</option>
                    <option value="200">200</option>
                    <option value="500">500</option>
@@ -5269,7 +5269,7 @@
     text += `  <div class="selectRows"><label title="Number of rows to display (2000 max)">
                  <span class="labelRows">Rows: </span>
                  <input type="number" class="nbrRows" id="nbrRows" list="nbrOfRows" autocomplete="off" min="1" max="2000" step="1" size="4" value="" placeholder="${g_nMax}">
-                 <datalist id="nbrOfRows"> <!-- Does not seem to work in Chrome 83 -->
+                 <datalist id="nbrOfRows"> <!-- Ok in Chrome 120 -->
                    <option value="100">100 (default)</option>
                    <option value="200">200</option>
                    <option value="500">500</option>
@@ -5281,7 +5281,7 @@
     text += `  <div class="selectStep"><label title="Blockheight interval between two rows">
                  <span class="labelStep">Interval: </span>
                  <input type="number" class="nbrStep" id="nbrStep" list="nbrOfSteps" autocomplete="off" min="1" value="" step="1" size="4" placeholder="${g_dh}">
-                 <datalist id="nbrOfSteps"> <!-- Does not seem to work in Chrome 83 -->
+                 <datalist id="nbrOfSteps"> <!-- Ok in Chrome 120 -->
                    <option value="1">1 (default)</option>
                    <option value="60">60 (~hour)</option>
                    <option value="1440">1,440 (~day)</option>
