@@ -4257,14 +4257,8 @@
     localStorage.setItem('g_' + g_network + '_nMaxTxs', g_nMaxTxs);
     //localStorage.setItem('g_' + g_network + '_hMin', g_hMin);  // We don't store this one in localStorage. It's either in the URL or empty.
     //localStorage.setItem('g_' + g_network + '_hMax', g_hMax);  // We don't store this one in localStorage. It's either in the URL or empty.
-    // Create or replace these parameters in the URL search parameters
-    let args = new URL(window.location).searchParams;
-    args.set('nMaxTxs', g_nMaxTxs);
-    args.set('hMin', g_hMin);
-    args.set('hMax', g_hMax);
-    // Update the URL (without full HTML reload) and reload only the page part
-    history.pushState(null, '', window.location.pathname + '?' + args.toString());
-    loadPageFromURL();
+    // Update the URL and reload the page (without full HTML reload)
+    showPage(g_type, { id: g_id, nMaxTxs: g_nMaxTxs, hMin: g_hMin, hMax: g_hMax });
   }
 </script>
 
@@ -4317,14 +4311,8 @@
     localStorage.setItem('g_' + g_network + '_nMaxOps', g_nMaxOps);
     //localStorage.setItem('g_' + g_network + '_hMin', g_hMin);  // We don't store this one in localStorage. It's either in the URL or empty.
     //localStorage.setItem('g_' + g_network + '_hMax', g_hMax);  // We don't store this one in localStorage. It's either in the URL or empty.
-    // Create or replace these parameters in the URL search parameters
-    let args = new URL(window.location).searchParams;
-    args.set('nMaxOps', g_nMaxOps);
-    args.set('hMin', g_hMin);
-    args.set('hMax', g_hMax);
-    // Update the URL (without full HTML reload) and reload only the page part
-    history.pushState(null, '', window.location.pathname + '?' + args.toString());
-    loadPageFromURL();
+    // Update the URL and reload the page (without full HTML reload)
+    showPage(g_type, { id: g_id, nMaxOps: g_nMaxOps, hMin: g_hMin, hMax: g_hMax });
   }
 </script>
 
@@ -4353,12 +4341,8 @@
     // Get max block height (even when empty)
     g_height = document.getElementById('maxHeight').value;
     // Remark: We don't store this one in localStorage. It's either in the URL or empty.
-    // Create or replace these parameters in the URL search parameters
-    let args = new URL(window.location).searchParams;
-    args.set('height', g_height);
-    // Update the URL (without full HTML reload) and reload only the page part
-    history.pushState(null, '', window.location.pathname + '?' + args.toString());
-    loadPageFromURL();
+    // Update the URL and reload the page (without full HTML reload)
+    showPage(g_type, { height: g_height, adj: g_adj });
   }
 </script>
 
@@ -5573,15 +5557,8 @@
     localStorage.setItem('g_' + g_network + '_nMax', g_nMax);
     localStorage.setItem('g_' + g_network + '_dh', g_dh);
     //localStorage.setItem('g_' + g_network + '_hMax', g_hMax);  // We don't store this one in localStorage. It's either in the URL or empty.
-    // Create or replace these parameters in the URL search parameters
-    let args = new URL(window.location).searchParams;
-    args.set('cols', g_cols);
-    args.set('nMax', g_nMax);
-    args.set('dh', g_dh);
-    args.set('hMax', g_hMax);
-    // Update the URL (without full HTML reload) and reload only the page part
-    history.pushState(null, '', window.location.pathname + '?' + args.toString());
-    loadPageFromURL();
+    // Update the URL and reload the page (without full HTML reload)
+    showPage(g_type, { cols: g_cols, nMax: g_nMax, dh: g_dh, hMax: g_hMax, graph: g_graphs });
   }
 
   // DRAG-AND-DROP OPTIONS FOR THE COLUMN HEADERS CHECKBOXES
