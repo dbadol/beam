@@ -4490,16 +4490,15 @@
 
     // Draw the cursor line (it starts out of view at x=-100 and will only appear on hover)
     // Remark: We put everything in an embedded SVG, so that all X positions can be changed at once (and its sizes can be both absolute 'px' and relative '%')
-    // However, Chrome 83 does not allow using 'transform' on the SVG element itself (to center its elements without 'viewBox', which would make all shapes to scale with the SVG).
-    // So we embed the SVG in a 'foreignObject'... to which we apply the transform!
-    text += `<foreignObject id="graphCursor" x="-100" y="0" width="20" height="100%" transform="translate(-8 0)">
-               <svg x="0" y="0" width="20" height="100%">
+    // We translate the inner <g> element (with overflow:visible) to center the SVG elements without 'viewBox' (which would make all shapes to scale with the SVG).
+    text += `<svg id="graphCursor" x="-100" y="0" width="20" height="100%" style="overflow:visible;">
+               <g transform="translate(-8 0)">
                  <line id="graphCursorLine" x1="8" y1="0" x2="8" y2="${100 - 100 * g_graph.area.xmin / g_graph.height}%" stroke="black" stroke-width="2" vector-effect="non-scaling-stroke" />
                  <polygon id="graphCursorMarker" points="0 0, 16 0, 8 16" fill="black" vector-effect="non-scaling-stroke">
                    <title>Go to this row</title>
                  </polygon>
-               </svg>
-             </foreignObject>`;
+               </g>
+             </svg>`;
     // Apply the content of SVG
     graphSVG.innerHTML = text;
     // Add event listeners for the hovering effects (the cursor will follow the mouse, showing graph values)
@@ -5033,17 +5032,16 @@
     }
     // Draw value indicator (it starts out of view at x=-300 and will only appear with the graph cursor)
     // Remark: We put everything in an embedded SVG, so that all X positions can be changed at once.
-    // However, Chrome 83 does not allow using 'transform' on the SVG element itself.
-    // So we embed the SVG in a 'foreignObject'... to which we apply the transform!
-    // We also use 'foreignObject' to handle the text as HTML, because it's much easier to style...
-    text += `<foreignObject id="scaleCursorX" x="-300" y="0" width="200" height="1" style="overflow:visible;" transform="translate(-100 0)">
-               <svg x="0" y="0" width="200" height="100">
+    // We translate the inner <g> element (with overflow:visible) to center the SVG elements without 'viewBox' (which would make all shapes to scale with the SVG).
+    // We use an inner 'foreignObject' to handle the text as HTML, because it's much easier to style...
+    text += `<svg id="scaleCursorX" x="-300" y="0" width="200" height="1" style="overflow:visible;">
+               <g transform="translate(-100 0)">
                  <polygon id="scaleCursorXMarker" points="95 10, 100 0, 105 10" fill="${color}" stroke="none" vector-effect="non-scaling-stroke" />
                  <foreignObject x="0" y="10" width="200" height="1" style="overflow:visible;">
                    <div style="text-align:center;"><span id="scaleCursorXValue" style="font-size:1rem;font-weight:bold;color:${color};white-space:nowrap;"></span></div>
                  </foreignObject>
-               </svg>
-             </foreignObject>`;
+               </g>
+             </svg>`;
     // Close bounding box group, svg and container
     text += '</g></svg></div>';
     // Put the SVG in the container of the axis
@@ -5105,18 +5103,17 @@
     }
     // Draw value indicator (it starts out of view at y=-100 and will only appear with the graph cursor)
     // Remark: We put everything in an embedded SVG, so that all Y positions can be changed at once.
-    // However, Chrome 83 does not allow using 'transform' on the SVG element itself.
-    // So we embed the SVG in a 'foreignObject'... to which we apply the transform!
-    // We also use 'foreignObject' to handle the text as HTML, because it's much easier to style...
+    // We translate the inner <g> element (with overflow:visible) to center the SVG elements without 'viewBox' (which would make all shapes to scale with the SVG).
+    // We use an inner 'foreignObject' to handle the text as HTML, because it's much easier to style...
     if (!empty) {
-      text += `<foreignObject class="scaleCursorY" id="scaleCursorY_${code}" x="0" y="-100" width="100%" height="30" transform="translate(0 -15)">
-                 <svg x="0" y="0" width="100%" height="30">
+      text += `<svg class="scaleCursorY" id="scaleCursorY_${code}" x="0" y="-100" width="100%" height="30" style="overflow:visible;">
+                 <g transform="translate(0 -15)">
                    <polygon class="scaleCursorYMarker" points="10 10, 0 15, 10 20" fill="${color}" stroke="none" vector-effect="non-scaling-stroke" />
                    <foreignObject x="10" y="10" width="1" height="1" style="overflow:visible;">
                      <div><span class="scaleCursorYValue" id="scaleCursorYValue_${code}" style="vertical-align:top;font-size:1rem;font-weight:bold;color:${color};white-space:nowrap;"></span></div>
                    </foreignObject>
-                 </svg>
-               </foreignObject>`;
+                 </g>
+               </svg>`;
     }
     // Close bounding box group, svg and container
     text += '</g></svg></span>';
