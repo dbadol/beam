@@ -12,7 +12,7 @@
   General rules for developement:
   - Everything is kept in one single standalone file, without external dependencies.
   - No cookies, no trackers. Only local storage to remember user's preferences.
-  - Vanilla HTML/JS/CSS compatible with Chrome 120 (and modern Firefox and Safari).
+  - Vanilla HTML/JS/CSS compatible with Beam Wallet's Chrome 120 (as well as modern Firefox and Safari).
   - 'use strict' in all <script> blocks to force safer javascript (e.g. no undeclared variables, etc.).
   - Quotes are double for HTML and single for JS (and backticks to allow using both, multilines and variable substitutions).
   - Rule of thumb: 'undefined' is set by the computer (multiple causes) while 'null' is set by the developer (= no value by choice). We use 'value == null' to check both.
@@ -1248,7 +1248,7 @@
     border-bottom-right-radius: 0; /* Remove bottom round corners when expanded... */
     border-bottom-left-radius: 0; /* ...just because it's nice! :-) */
   }
-  .collapsible-label::-webkit-details-marker { /* Needed on Chrome 83 to hide the default triangle */
+  .collapsible-label::-webkit-details-marker { /* Needed on Safari to hide the default triangle */
     display: none;
   }
   .collapsible-label::before {
@@ -1372,7 +1372,7 @@
     border-width: 1px;
     border-color: var(--color_config_collapsible_description);
     border-radius: var(--round-corner-radius-small); /* Round corners */
-    appearance: textfield; /* Hide arrows (not compatible with Chrome 83) */
+    appearance: textfield; /* Hide arrows on Firefox (ok in Chrome 120) */
   }
   .nbrRows, .nbrStep { /* Input numbers */
     width: 6rem;
@@ -1383,7 +1383,7 @@
   .nbrRows::-webkit-outer-spin-button, .nbrRows::-webkit-inner-spin-button,
   .nbrStep::-webkit-outer-spin-button, .nbrStep::-webkit-inner-spin-button,
   .inputBlockHeight::-webkit-outer-spin-button, .inputBlockHeight::-webkit-inner-spin-button {
-    -webkit-appearance: none; /* Hide arrows on Chrome */
+    -webkit-appearance: none; /* Hide arrows on Chrome and Safari */
     margin: 0; /* This is also said to be needed... */
   }
   .nbrRows:focus, .nbrStep:focus, .inputBlockHeight:focus {
@@ -1628,7 +1628,7 @@
     background-color: var(--color_table_header_active);
   }
   .filtersOff th, .filtersOn th { /* Make header rows sticky to the top of the window */
-    /* Remark: On Chrome 83, sticky only works on 'th' (not on 'thead' or 'tr') */
+    /* Remark: Safari only reliably supports 'sticky' on 'th' elements (not 'thead' or 'tr') */
     position: sticky;
     top: 0;
     z-index: 10;
@@ -1781,7 +1781,7 @@
     border: none;
     appearance: none; /* Hide the dropdown arrow */
     -moz-appearance: none; /* Needed on older Firefox */
-    -webkit-appearance: none; /* Needed in Chrome 83 */
+    -webkit-appearance: none; /* Needed on older Safari */
     width: 1.2em; /* Display only the first character of the selected option */
     font-size: 1.4rem;
     line-height: 1.3;
@@ -2027,7 +2027,7 @@
             <select id="NetworkSelect" title="Change network" name="network"></select>
             <!-- CSS micro-spinner to indicate ongoing explorer node queries -->
             <span id="NetworkSpinner" title="Querying explorer node..."></span>
-            <!-- Popup for selecting the network (We use 'dialog' because 'popover' does not work on Chrome 83) -->
+            <!-- Popup for selecting the network (we use 'dialog' because 'popover' works in Chrome 120 but requires very modern Firefox & Safari) -->
             <dialog class="popupDialog" id="nodeSelectionPopup">
               <form id="nodeSelectionForm" name="nodeSelectionForm" method="dialog" onsubmit="applyNodeSelection();">
                 <div class="popupTitle">- Explorer nodes -</div>
@@ -2921,7 +2921,7 @@
     setupGraph();
   }
 
-  function switchCollapsibles() { // This function is needed because Chrome 83 does not recognize 'name' in <details>...
+  function switchCollapsibles() { // This function is needed because 'name' in <details> is ok in Chrome 120 but requires very modern Firefox & Safari
     document.querySelectorAll('[name="tableOptionsCollapsibles"]').forEach(details => {
       details.querySelector('summary').addEventListener('click', (e) => { // Add a event listener on each <summary> element
         details = e.target.parentElement;
@@ -5334,7 +5334,7 @@
     text += '</div>';
     text += '</form>';
 
-    // Popup for pasting column codes (we use 'dialog' because 'popover' does not work on Chrome 83)
+    // Popup for pasting column codes (we use 'dialog' because 'popover' works in Chrome 120 but requires very modern Firefox & Safari)
     // Remark: We reject repetions for now (using a way too complex regexp!), but we should see how to manage them because the explorer node accepts them...
     text += '<dialog class="popupDialog" id="pasteColumnsPopup">';
     text += `<form id="pasteColumnsForm" name="pasteColumnsForm" method="dialog" onsubmit="applyPasteColumns();">
@@ -5380,7 +5380,7 @@
                         </select>
                       </span>
                       <span id="resetColors"><a href="javascript:openDialog('resetGraphColorsPopup');" title="Reset all graph colors"><svg width="1.5rem" height="1.5rem"><use href="#palette_icon"/></svg></a></span>
-                      <!-- Confirmation popup (we use 'dialog' because 'popover' does not work on Chrome 83) -->
+                      <!-- Confirmation popup (we use 'dialog' because 'popover' works in Chrome 120 but requires very modern Firefox & Safari) -->
                       <dialog class="popupDialog" id="resetGraphColorsPopup">
                         <form id="resetGraphColorsForm" name="resetGraphColorsForm" method="dialog" onsubmit="resetGraphColors();">
                           <div class="popupTitle">Reset all graph colors to defaults?</div>
@@ -5646,7 +5646,7 @@
         let myRow = myTable.rows[0];
         // If first row exists and all its cells are <th> or have a span with a 'th' class, then mark the row as header.
         // We also enforce the use of <thead> to ensure that the row won't be included in the tbodies that will be filtered and sorted.
-        // And since Chrome 83 (as in Beam Wallet) can only do 'sticky' on 'th' elements, we also change all its 'td' into 'th'.
+        // And since Safari only reliably supports 'sticky' on 'th' elements (not 'thead' or 'tr'), we also change all its 'td' into 'th'.
         if (myRow && (myRow.querySelectorAll('td > span.th').length + myRow.querySelectorAll('th').length == myRow.cells.length)) {
           // If that first row is not already inside a thead (which means it's implicitely inside a tbody), then create a thead and move the row inside it.
           if (myRow.parentNode.nodeName != 'THEAD') {
