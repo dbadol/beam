@@ -5006,7 +5006,7 @@
     // Remark: The height of the SVG will be redefined at the end, to fit all its content (including text).
     // Remark: The title will be updated to give all the x axis values at cursor position.
     let text = `<div id="xAxisContainer" title="${name}">`;
-    text += `<svg id="xAxisSVG" width="100%" height="20px" style="display:block;">`; // We set 'display:block;' to ensure top vertical alignement in Chrome 83
+    text += `<svg id="xAxisSVG" width="100%" height="20px" style="display:block;">`; // We set 'display:block;' to avoid inline SVG baseline spacing and ensure top vertical alignment
     text += `<g id="boundingBox" style="display:block;">`; // This group will allow measuring the bounding box of the whole thing (axis + text)
     // Get arrays of nicely defined ticks ('primary', 'secondary', with nice 'min' and 'max')
     const ticks = g_graph.xTicks[code];
@@ -5988,8 +5988,7 @@
         if (tbodies.length > 1 ? !results_tbodies.includes(1) : !results_rows.includes(1, 1)) { break; }
       }
     }
-    // Special hack to avoid a display bug on Chrome 83 (when used as Beam Wallet DApp):
-    // If a tbody is hidden, then each of its rows must also be hidden!
+    // Propagate each tbody's visibility to its rows so that CSS and other functions can easily see which rows are visible/hidden.
     if (tbodies.length > 1) {
       // Performance: Use a general row index counter (independent of tbodies)
       // to avoid expensive .rowIndex calls (which trigger layout reflows)
