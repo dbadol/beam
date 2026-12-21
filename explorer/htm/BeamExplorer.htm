@@ -3703,27 +3703,22 @@
       }
     }
 
-    // Set up an AbortController with a timer to abort if the explorer node does not respond in time.
-    // Note: AbortSignal.timeout(ms) is only available in Chrome 103+, so we use AbortController & setTimeout for Chrome 83.
-    const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-
     // Activate micro-spinner
     setQuerySpinner(true);
 
     try {
-      const response = await fetch(url, { signal: controller.signal });
+      // Abort automatically if the explorer node does not respond in time (AbortSignal.timeout(ms) is supported in Chrome 120 and modern Firefox & Safari)
+      const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
       if (!response.ok) {
         throw new Error('Explorer node responded with HTTP status: ' + response.status);
       }
       return await response.json();
     } catch (err) {
-      if (err.name === 'AbortError') {
+      if (err.name === 'TimeoutError') {
         throw new Error(`Explorer node request timed out after ${timeoutMs / 1000}s`);
       }
       throw err;
     } finally {
-      clearTimeout(timeoutId); // Always clear the timer once completed or errored
       setQuerySpinner(false); // Hide micro-spinner when request completes or errors
     }
   }
